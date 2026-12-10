@@ -72,8 +72,8 @@ private:
 // per note (chosen by ForgeParams::mode at note-on), a shared body
 // resonator, output saturation, live pitch wheel and mod-wheel vibrato on
 // every mode, and glide: the 808 always slides from the last note, the
-// string and fiddle slide when a new key is pressed while another is held
-// (legato), so a single note starts clean on pitch. Real-time safe: setSampleRate() reserves all storage; every
+// string and fiddle slide when a new key is pressed while another is still
+// held down (legato), so a single note starts clean on pitch. Real-time safe: setSampleRate() reserves all storage; every
 // other method reuses it.
 class KeyboardSynth {
 public:

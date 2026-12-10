@@ -517,7 +517,7 @@ hem::dsp::RiffRepairParams EngineGlue::riffParams(const ParamBus& bus) noexcept 
     p.keyScaleSnapAmount    = bus.get(ParamId::RiffRepair_KeyScaleSnap);
     p.pitchCorrectionAmount = bus.get(ParamId::RiffRepair_PitchCorrectionAmount);
     p.fineTuneCents         = bus.get(ParamId::RiffRepair_FineTune);
-    p.formantLock           = bus.get(ParamId::RiffRepair_TdPsolaFormantLock) >= 0.5f;
+    p.formantLock           = std::clamp(bus.get(ParamId::RiffRepair_TdPsolaFormantLock), 0.0f, 1.0f);
     p.key                   = static_cast<int>(std::lround(bus.get(ParamId::SessionKey)));
     return p;
 }

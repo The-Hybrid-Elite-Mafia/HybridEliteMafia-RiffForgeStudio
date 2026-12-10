@@ -56,8 +56,10 @@ int KeyboardSynth::pickVoice() noexcept {
 
 void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     velocity = std::clamp(velocity, 0.0f, 1.0f);
+    // Legato = another key is still down (even if its plucked string has
+    // already died away).
     bool legato = false;
-    for (const auto& o : voices_) legato = legato || (o.held && o.active());
+    for (const auto& o : voices_) legato = legato || o.held;
     const int idx = pickVoice();
     Voice& v = voices_[static_cast<std::size_t>(idx)];
     v.ks.stop(); v.bow.stop(); v.sub.stop();

@@ -47,7 +47,8 @@ std::vector<std::int64_t> RiffRepair::onsets(const float* in, std::size_t n,
                                              const RiffRepairParams& p) {
     if (!in || n == 0) return {};
     // Knob 0 -> few onsets (sensitivity 2.5), 1 -> many (sensitivity 1.05).
-    const float sens = 2.5f - 1.45f * std::clamp(p.transientSensitivity, 0.0f, 1.0f);
+    // Knob 0 -> only clear, strong attacks (2.5); 1 -> soft ghost notes too (0.7).
+    const float sens = 2.5f - 1.8f * std::clamp(p.transientSensitivity, 0.0f, 1.0f);
     return onset_.detect(in, n, sens);
 }
 
@@ -163,23 +164,23 @@ std::vector<float> RiffRepair::pitchCorrect(const float* in, std::size_t n,
     if (n >= frame)
         detectedHz = yin_.estimate(in + bestOff, frame);
 
-    float shift = p.tuneSemitones + p.fineTuneCents / 100.0f;
-    if (detectedHz > 0.0f) {
-        // Correct to the exact pitch of the nearest in-key note: a riff 30
-        // cents flat of A is pulled the whole 30 cents, not just whole
-        // semitones.
-        const double exact = 69.0 + 12.0 * std::log2(static_cast<double>(detectedHz) / 440.0);
-        const int   midi    = static_cast<int>(std::lround(exact));
-        const int   snapped = snapMidiToKey(midi, p.key);
-        const float toScale = static_cast<float>(static_cast<double>(snapped) - exact);
-        shift += std::clamp(p.keyScaleSnapAmount, 0.0f, 1.0f) *
-                 std::clamp(p.pitchCorrectionAmount, 0.0f, 1.0f) * toScale;
-        targetHz = detectedHz * std::pow(2.0f, shift / 12.0f);
-    }
+    // Every note is corrected on its own: its pitch is pulled toward the
+    // nearest in-key note (exact, cents included) by key snap x correction,
+    // then the global tune + fine offset is added.
+    const float base = p.tuneSemitones + p.fineTuneCents / 100.0f;
+    const float pull = std::clamp(p.keyScaleSnapAmount, 0.0f, 1.0f) *
+                       std::clamp(p.pitchCorrectionAmount, 0.0f, 1.0f);
+    auto semis = [&](float hz) -> float {
+        if (hz <= 0.0f || pull <= 0.0f) return base;
+        const double exact = 69.0 + 12.0 * std::log2(static_cast<double>(hz) / 440.0);
+        const int snapped = snapMidiToKey(static_cast<int>(std::lround(exact)), p.key);
+        return base + pull * static_cast<float>(static_cast<double>(snapped) - exact);
+    };
+    if (detectedHz > 0.0f) targetHz = detectedHz * std::pow(2.0f, semis(detectedHz) / 12.0f);
 
-    if (std::fabs(shift) < 1.0e-4f)
+    if (std::fabs(base) < 1.0e-4f && pull <= 0.0f)
         return std::vector<float>(in, in + n);
-    return psola_.shift(in, n, shift, p.formantLock);
+    return psola_.shiftTrackedAmount(in, n, semis, p.formantLock);
 }
 
 std::vector<hem::midi::Note> RiffRepair::extract(const float* in, std::size_t n,

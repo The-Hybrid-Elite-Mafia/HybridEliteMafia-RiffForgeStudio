@@ -8,125 +8,117 @@ namespace hem::dsp {
 
 void TdPsola::init(double sampleRate) {
     sampleRate_ = (sampleRate > 0.0) ? sampleRate : 48000.0;
-    yin_.init(sampleRate_, 2048, 0.15f);
+    yin_.init(sampleRate_, kFrame, 0.15f);
+    yin_.setRange(50.0f, 1500.0f);
 }
 
-std::vector<std::size_t> TdPsola::findPitchMarks(const float* input, std::size_t n,
-                                                 float& detectedHz) {
-    const std::size_t frame = 2048;
-    if (n < frame) { detectedHz = -1.0f; return {}; }
-
-    // Estimate pitch at the signal's center for stability.
-    const std::size_t center = (n - frame) / 2;
-    const float hz = yin_.estimate(input + center, frame);
-    detectedHz = hz;
-    if (hz <= 0.0f) return {};
-
-    const std::size_t period = static_cast<std::size_t>(
-        std::round(sampleRate_ / static_cast<double>(hz)));
-    if (period < 8) return {};
-
-    // Place marks at the POSITIVE peak within +/- search samples of each
-    // ideal period boundary. Using signed max (not |x|) keeps marks one full
-    // period apart; |x| would double them and effectively halve the period.
-    const std::size_t search = std::max<std::size_t>(4, period / 4);
-    std::vector<std::size_t> marks;
-    marks.reserve(n / period + 2);
-
-    std::size_t pos = period;
-    while (pos + search < n) {
-        const std::size_t lo = (pos >= search) ? pos - search : 0;
-        const std::size_t hi = std::min(n - 1, pos + search);
-        std::size_t best    = pos;
-        float       bestVal = input[pos];
-        for (std::size_t i = lo; i <= hi; ++i) {
-            if (input[i] > bestVal) { bestVal = input[i]; best = i; }
-        }
-        marks.push_back(best);
-        pos = best + period;
+std::vector<float> TdPsola::trackPitch(const float* input, std::size_t n) {
+    std::vector<float> hz;
+    if (!input || n < kFrame) return hz;
+    for (std::size_t pos = 0; pos + kFrame <= n; pos += kHop) {
+        // Too quiet to be a note: unvoiced.
+        double e = 0.0;
+        for (std::size_t i = 0; i < kFrame; i += 4) { const double v = static_cast<double>(input[pos + i]); e += v * v; }
+        if (e / (kFrame / 4.0) < 1.0e-7) { hz.push_back(-1.0f); continue; }
+        const float f = yin_.estimate(input + pos, kFrame);
+        hz.push_back((f > 0.0f && yin_.lastConfidence() > 0.5f) ? f : -1.0f);
     }
-    return marks;
+    return hz;
 }
 
-std::vector<float> TdPsola::shift(const float* input, std::size_t numSamples,
+std::vector<float> TdPsola::shift(const float* input, std::size_t n,
                                   float shiftSemitones, bool formantRetain) {
-    if (numSamples == 0) return {};
-    float detectedHz = -1.0f;
-    const auto marks = findPitchMarks(input, numSamples, detectedHz);
-    if (marks.size() < 2 || detectedHz <= 0.0f) {
-        return std::vector<float>(input, input + numSamples); // unvoiced: pass through
-    }
+    return shiftTracked(input, n, [shiftSemitones](float) { return shiftSemitones; }, formantRetain);
+}
 
-    const double ratio    = std::pow(2.0, static_cast<double>(shiftSemitones) / 12.0);
-    const std::size_t srcPeriod = static_cast<std::size_t>(
-        std::round(sampleRate_ / static_cast<double>(detectedHz)));
-    const std::size_t newPeriod = std::max<std::size_t>(
-        2, static_cast<std::size_t>(std::round(static_cast<double>(srcPeriod) / ratio)));
-    // Formant lock ON: each output grain is one source period either side,
-    // copied as is -- the spectral envelope (the "body" of the voice or
-    // instrument) stays put while the pitch moves. OFF: each grain is
-    // squeezed/stretched by the pitch ratio, so the formants move with the
-    // pitch (the brighter, "chipmunk" sound of a plain speed-up).
-    const double grainScale = formantRetain ? 1.0 : ratio;
-    const std::size_t grainHalf = std::max<std::size_t>(
-        2, static_cast<std::size_t>(std::round(static_cast<double>(srcPeriod) / grainScale)));
+std::vector<float> TdPsola::shiftTracked(const float* input, std::size_t n,
+                                         const std::function<float(float)>& semitonesFor,
+                                         bool formantRetain) {
+    return shiftTrackedAmount(input, n, semitonesFor, formantRetain ? 1.0f : 0.0f);
+}
 
-    // How far either side of a source mark a grain reads.
-    const std::size_t readSpan = formantRetain
-        ? grainHalf
-        : static_cast<std::size_t>(std::ceil(static_cast<double>(grainHalf) * grainScale)) + 1;
+std::vector<float> TdPsola::shiftTrackedAmount(const float* input, std::size_t n,
+                                               const std::function<float(float)>& semitonesFor,
+                                               float formantRetain01) {
+    const double keep = std::clamp(static_cast<double>(formantRetain01), 0.0, 1.0);
+    if (!input || n == 0) return {};
+    const std::vector<float> track = trackPitch(input, n);
+    if (track.empty()) return std::vector<float>(input, input + n);
+    auto pitchAt = [&](std::size_t pos) {
+        const long k = (static_cast<long>(pos) - static_cast<long>(kFrame / 2)) / static_cast<long>(kHop);
+        return track[static_cast<std::size_t>(std::clamp<long>(k, 0, static_cast<long>(track.size()) - 1))];
+    };
 
-    std::vector<float> output(numSamples, 0.0f);
-    std::vector<float> norm(numSamples, 0.0f);
-
-    // Build a Hann grain envelope of width 2*grainHalf.
-    const std::size_t grainLen = 2 * grainHalf;
-    Window grainWin;
-    grainWin.init(WindowType::Hann, grainLen);
-
-    std::size_t writePos = marks.front();
-    std::size_t markIdx  = 0;
-
-    while (writePos + grainHalf < numSamples) {
-        // Pick the source mark nearest to the current write position.
-        while (markIdx + 1 < marks.size() &&
-               std::labs(static_cast<long>(marks[markIdx + 1]) - static_cast<long>(writePos)) <
-               std::labs(static_cast<long>(marks[markIdx]) - static_cast<long>(writePos))) {
-            ++markIdx;
+    // 1. Analysis marks: one per period on the waveform's peaks while a note
+    //    sounds; every 5 ms where nothing is pitched.
+    struct Mark { std::size_t pos; std::size_t period; bool voiced; };
+    std::vector<Mark> marks;
+    const auto unvoicedStep = static_cast<std::size_t>(0.005 * sampleRate_);
+    std::size_t m = 0;
+    {
+        const float hz0 = pitchAt(0);
+        if (hz0 > 0.0f) {      // start the first voiced mark on a peak
+            const auto p0 = static_cast<std::size_t>(sampleRate_ / static_cast<double>(hz0));
+            std::size_t best = 0;
+            for (std::size_t i = 0; i < std::min(p0, n); ++i) if (input[i] > input[best]) best = i;
+            m = best;
         }
-        const std::size_t srcCenter = marks[markIdx];
-        if (srcCenter < readSpan || srcCenter + readSpan >= numSamples) break;
-
-        for (std::size_t i = 0; i < grainLen; ++i) {
-            // The grain center must land at writePos: so grain sample i goes
-            // to writePos - grainHalf + i. Skip any i whose destination is
-            // negative or past the output -- never collapse to dst=i, which
-            // would stack every leading grain at index 0.
-            if (i + writePos < grainHalf) continue;
-            const std::size_t dstIdx = writePos - grainHalf + i;
-            if (dstIdx >= output.size()) break;
-            const float w = grainWin.value(i);
-            float x;
-            if (formantRetain) {
-                x = input[srcCenter - grainHalf + i];
-            } else {
-                // Read the source period at `ratio` speed around its centre.
-                const double rel = (static_cast<double>(i) - static_cast<double>(grainHalf)) * grainScale;
-                const double sp  = static_cast<double>(srcCenter) + rel;
-                const auto   i0  = static_cast<std::size_t>(std::floor(sp));
-                const float  fr  = static_cast<float>(sp - std::floor(sp));
-                x = input[i0] + fr * (input[i0 + 1] - input[i0]);
-            }
-            output[dstIdx] += x * w;
-            norm[dstIdx]   += w;
+    }
+    while (m < n) {
+        const float hz = pitchAt(m);
+        const bool voiced = hz > 0.0f;
+        const std::size_t P = voiced ? std::max<std::size_t>(8, static_cast<std::size_t>(std::lround(sampleRate_ / static_cast<double>(hz))))
+                                     : unvoicedStep;
+        marks.push_back({m, P, voiced});
+        std::size_t next = m + P;
+        if (voiced && next < n) {
+            const std::size_t search = std::max<std::size_t>(2, P / 4);
+            const std::size_t lo = next - std::min(next, search);
+            const std::size_t hi = std::min(n - 1, next + search);
+            std::size_t best = next;
+            for (std::size_t i = lo; i <= hi; ++i) if (input[i] > input[best]) best = i;
+            next = std::max(best, m + P / 2 + 1);
         }
-        writePos += newPeriod;
+        m = next;
     }
+    if (marks.empty()) return std::vector<float>(input, input + n);
 
-    for (std::size_t i = 0; i < output.size(); ++i) {
-        if (norm[i] > 1e-8f) output[i] /= norm[i];
+    // 2. Synthesis: walk the output in steps of the new period, copying the
+    //    grain of the nearest analysis mark.
+    std::vector<float> out(n, 0.0f), norm(n, 0.0f);
+    std::size_t j = 0;
+    double t = static_cast<double>(marks.front().pos);
+    while (t < static_cast<double>(n)) {
+        while (j + 1 < marks.size() &&
+               std::fabs(static_cast<double>(marks[j + 1].pos) - t) <= std::fabs(static_cast<double>(marks[j].pos) - t))
+            ++j;
+        const Mark& M = marks[j];
+        const double ratio = M.voiced
+            ? std::pow(2.0, static_cast<double>(semitonesFor(static_cast<float>(sampleRate_ / static_cast<double>(M.period)))) / 12.0)
+            : 1.0;
+        // Grain squeeze: none when the body is kept, the full pitch ratio
+        // when it moves with the pitch, part way in between.
+        const double scale = M.voiced ? std::pow(ratio, 1.0 - keep) : 1.0;
+        const auto half = std::max<std::size_t>(2, static_cast<std::size_t>(std::lround(static_cast<double>(M.period) / scale)));
+        const auto centre = static_cast<long>(std::lround(t));
+        for (std::size_t i = 0; i < 2 * half; ++i) {
+            const long d = centre - static_cast<long>(half) + static_cast<long>(i);
+            if (d < 0 || d >= static_cast<long>(n)) continue;
+            const double sp = static_cast<double>(M.pos) + (static_cast<double>(i) - static_cast<double>(half)) * scale;
+            if (sp < 0.0 || sp >= static_cast<double>(n - 1)) continue;
+            const auto i0 = static_cast<std::size_t>(sp);
+            const float fr = static_cast<float>(sp - static_cast<double>(i0));
+            const float x = input[i0] + fr * (input[i0 + 1] - input[i0]);
+            const float w = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * static_cast<double>(i) /
+                                                                    static_cast<double>(2 * half)));
+            out[static_cast<std::size_t>(d)]  += x * w;
+            norm[static_cast<std::size_t>(d)] += w;
+        }
+        t += M.voiced ? std::max(2.0, static_cast<double>(M.period) / ratio) : static_cast<double>(M.period);
     }
-    return output;
+    for (std::size_t i = 0; i < n; ++i)
+        out[i] = (norm[i] > 1.0e-3f) ? out[i] / norm[i] : input[i];
+    return out;
 }
 
 } // namespace hem::dsp

@@ -21,6 +21,25 @@
 //     card through WASAPI); the driver list is still reported.
 //   Pass/fail rules, thresholds and the sound comparison are unchanged.
 //
+// Version 2.1 (Dec 10 2026, after the engine work that wired the dead controls):
+//   * per-control CONTEXT (written into each control's note): a control that
+//     acts on something is measured with that something present -- notes in
+//     the piano roll, a one-note forger layer, a loose riff on track 1 for the
+//     Riff Lab, a song from a stand-in ACE-Step server (tests/FakeAceServer.hpp,
+//     documented ACE-Step 1.5 API shapes), recording with a sound-card note,
+//     a saved project to OPEN, a WAV to IMPORT. Radio buttons that are already
+//     selected are measured from another choice.
+//   * keys pressed AFTER the control (C#4, then F#4 legato, then released),
+//     for controls that shape the next note (octave, chord, glide, release).
+//   * tap tempo is tapped twice, 0.5 s apart (one tap cannot set a tempo).
+//   * background work (Riff Lab render, forger build, ACE jobs) is waited for.
+//   * the "what changed" check also sees loop, clips, ACE request/results,
+//     piano-roll notes, forger layers, plug-ins and bank routing.
+//   * a stepped control with exactly 2 positions that sounds different in
+//     both counts as WORKS (a switch can only make 2 sounds).
+//   * VST3 slot buttons pick the HemTestGain test effect (HEM_VST3_PICK).
+//   Thresholds and the sound comparison are still unchanged.
+//
 // What it checks:
 //   1. CONTROLS  Every control in the real ControlManifest (unique ParamIds).
 //                Knobs / faders / sliders are swept 0, .25, .5, .75, 1 (or
@@ -70,6 +89,9 @@
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
+#include "ui/PianoRollView.hpp"
+#include "midi/PatternForge.hpp"
+#include "FakeAceServer.hpp"
 
 #if defined(HEM_HAS_MINIAUDIO)
 #  include "miniaudio.h"
@@ -84,6 +106,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <new>
 #if defined(_WIN32)
@@ -331,23 +354,56 @@ struct Rig {
     }
 };
 
-// Non-audio state the controls can change: transport, BPM, tracks, ACE tags,
-// files written. Used so a button that does real non-sound work is credited.
+// Non-audio state the controls can change: transport, BPM, loop, tracks and
+// clips, ACE request and jobs, piano-roll notes, forger layers, plug-ins,
+// files written, and which channel/stem the bank-switched controls drive.
+// Used so a control that does real non-sound work is credited.
 struct StateFingerprint {
     int         transport = 0;
     double      bpm = 0.0;
+    bool        loop = false;
     int         tracks = 0;
+    int         clips = 0;
     std::string tags;
+    std::string aceRequest;
+    int         aceReady = 0;
+    std::size_t rollNotes = 0;
+    int         forgeLayers = 0;
+    int         plugins = 0;
+    int         routing = 0;
     int         filesInProject = 0;
     bool operator==(const StateFingerprint&) const = default;
 };
+
+int routingOf(const hem::ui::ParamBus& bus) {
+    // Which parameter the first mixer-strip fader and the first ACE stem row
+    // drive right now (the bank buttons change these).
+    std::size_t n = 0;
+    const auto* m = hem::ui::controlManifest(n);
+    int r = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (m[i].name == "Mixer.Ch1.Fader" || m[i].name == "Ace.Stem1.Fader")
+            r = r * 4096 + int(hem::ui::resolveParam(m[i], bus));
+    }
+    return r;
+}
 
 StateFingerprint fingerprint(Rig& rig) {
     StateFingerprint f;
     f.transport = int(rig.glue->transport().state());
     f.bpm       = rig.glue->transport().bpm();
+    f.loop      = rig.bus.get(ParamId::TransportLoop) >= 0.5f;
     f.tracks    = rig.glue->timeline().numTracks();
+    for (int t = 0; t < f.tracks; ++t) f.clips += int(rig.glue->timeline().track(t).clips().size());
     f.tags      = rig.glue->aceTags().toTagsField();
+    f.aceRequest = hem::project::aceRequestSummary(*rig.glue, rig.bus);
+    for (int i = 0; i < hem::ai::AceJobs::kStems; ++i)
+        if (rig.glue->aceJobs().stem(i).state == hem::ai::AceJobs::State::Ready) ++f.aceReady;
+    f.rollNotes   = rig.glue->pianoRoll().size();
+    f.forgeLayers = rig.glue->forgeBench().layerCount();
+    for (int ch = 0; ch < hem::ui::kMixerChannels; ++ch)
+        f.plugins += rig.glue->channelInserts(ch).occupiedCount();
+    f.routing = routingOf(rig.bus);
     std::error_code ec;
     for (auto it = fs::recursive_directory_iterator(rig.projectDir, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
@@ -361,8 +417,16 @@ std::string describeChange(const StateFingerprint& a, const StateFingerprint& b)
     if (a.transport != b.transport)
         parts.push_back(std::string("transport ") + names[a.transport & 3] + " -> " + names[b.transport & 3]);
     if (a.bpm != b.bpm) parts.push_back("BPM " + fmt1(a.bpm) + " -> " + fmt1(b.bpm));
+    if (a.loop != b.loop) parts.push_back(std::string("loop ") + (b.loop ? "on" : "off"));
     if (a.tracks != b.tracks) parts.push_back("tracks " + std::to_string(a.tracks) + " -> " + std::to_string(b.tracks));
+    if (a.clips != b.clips) parts.push_back("clips " + std::to_string(a.clips) + " -> " + std::to_string(b.clips));
     if (a.tags != b.tags) parts.push_back("ACE tags changed");
+    if (a.aceRequest != b.aceRequest && a.tags == b.tags) parts.push_back("ACE request changed");
+    if (a.aceReady != b.aceReady) parts.push_back("ACE results " + std::to_string(a.aceReady) + " -> " + std::to_string(b.aceReady));
+    if (a.rollNotes != b.rollNotes) parts.push_back("piano-roll notes " + std::to_string(a.rollNotes) + " -> " + std::to_string(b.rollNotes));
+    if (a.forgeLayers != b.forgeLayers) parts.push_back("forger layers " + std::to_string(a.forgeLayers) + " -> " + std::to_string(b.forgeLayers));
+    if (a.plugins != b.plugins) parts.push_back("plug-ins " + std::to_string(a.plugins) + " -> " + std::to_string(b.plugins));
+    if (a.routing != b.routing) parts.push_back("bank switched (the on-screen controls now drive other channels/stems)");
     if (a.filesInProject != b.filesInProject)
         parts.push_back("files written " + std::to_string(b.filesInProject - a.filesInProject));
     std::string s;
@@ -379,10 +443,26 @@ struct Action {
     hem::ui::Tab  tab{};
     hem::ui::Rect rect{};
     bool          hold = false;
+    int           repeatAfterMs = 0;   // >0: click again after this much real time (tap tempo)
 };
 
-// Context for controls that only act on a sounding note: hold C4.
-constexpr int kContextKey = 60;
+// How a control is measured. Most need nothing; some only act in context:
+// a held or newly pressed note, content in the piano roll, a loaded forger
+// layer, a song from ACE-Step, a sound-card input while recording.
+struct Scenario {
+    std::string label;                          // written into the note
+    std::function<void(Rig&)> setup;            // applied before baseline AND action
+    bool   keyHeld  = false;                    // C4 down for the whole render
+    bool   keyAfter = false;                    // C#4 at 0.1 s, then F#4 (legato) at 0.6 s
+    bool   inputNote = false;                   // the sound card plays a note (0.2-1.2 s)
+    double seconds  = 0.0;                      // 0 = the normal render length
+    double keyAfterAt = 0.1;
+    std::function<void(Rig&)> afterAction;      // e.g. a click on the piano-roll grid
+};
+
+// Context keys.
+constexpr int kContextKey = 60;                 // C4 (held)
+constexpr int kAfterKey1  = 61, kAfterKey2 = 66; // C#4, F#4 (off the D-minor scale on purpose)
 
 struct RenderResult {
     Stereo           audio;
@@ -396,14 +476,25 @@ struct RenderResult {
 
 int g_renderCounter = 0;
 
+// Let background work finish the way a user waits a moment: the Riff Lab
+// render, the forger build, ACE-Step jobs (then one more frame to import).
+std::string settleBackground(Rig& rig) {
+    rig.glue->settleRiffLab(rig.bus);
+    rig.glue->settleForge(rig.bus);
+    rig.glue->aceJobs().settle();
+    rig.glue->sync(rig.bus);
+    return hem::project::dispatchFileCommands(*rig.glue, rig.bus, rig.projectDir);
+}
+
 RenderResult render(const std::string& clipPath, const fs::path& scratch,
-                    const Action& act, double seconds, bool holdKey = false) {
+                    const Action& act, double seconds, const Scenario& sc = {}) {
     const std::string projDir = (scratch / ("proj_" + std::to_string(g_renderCounter++))).string();
     // PLAY can only show what it does from a stopped transport.
     const bool startPlaying = !(act.type == Action::Type::Click && act.param == ParamId::TransportPlay);
     Rig rig(kSr, kBlock, clipPath, projDir, startPlaying);
     RenderResult r;
-    if (holdKey) {
+    if (sc.setup) { sc.setup(rig); settleBackground(rig); }
+    if (sc.keyHeld) {
         rig.bus.set(hem::ui::keyboardKeyParam(kContextKey), 1.0f);
         rig.glue->sync(rig.bus);
     }
@@ -411,25 +502,64 @@ RenderResult render(const std::string& clipPath, const fs::path& scratch,
 
     hem::ui::ControlInput input(rig.bus);
     bool pressed = false;
+    const double cx = act.rect.x + act.rect.w * 0.5;
+    const double cy = act.rect.y + act.rect.h * 0.5;
     if (act.type == Action::Type::Set) {
         rig.bus.set(act.param, act.value);
     } else if (act.type == Action::Type::Click) {
         // The app's own mouse code, pressed at the control's centre.
-        const double cx = act.rect.x + act.rect.w * 0.5;
-        const double cy = act.rect.y + act.rect.h * 0.5;
         pressed = input.press(act.tab, cx, cy) != nullptr;
         if (pressed && !act.hold) input.release();
+        if (pressed && act.repeatAfterMs > 0) {
+            // A second tap after real time passes (tap tempo needs two).
+            rig.glue->sync(rig.bus);
+            std::this_thread::sleep_for(std::chrono::milliseconds(act.repeatAfterMs));
+            input.press(act.tab, cx, cy);
+            input.release();
+        }
+    }
+    if (act.type == Action::Type::None && sc.afterAction) { sc.afterAction(rig); rig.glue->sync(rig.bus); }
+    if (act.type != Action::Type::None) {
+        rig.glue->sync(rig.bus);
+        if (std::string s = hem::project::dispatchFileCommands(*rig.glue, rig.bus, rig.projectDir); !s.empty())
+            r.statusLine = s;
+        if (sc.afterAction) { sc.afterAction(rig); rig.glue->sync(rig.bus); }
+        if (std::string s = settleBackground(rig); !s.empty()) r.statusLine = s;
     }
 
-    const std::size_t total = std::size_t(seconds * kSr);
+    const double secs = sc.seconds > 0.0 ? sc.seconds : seconds;
+    const std::size_t total = std::size_t(secs * kSr);
     r.audio.l.assign(total, 0.0f);
     r.audio.r.assign(total, 0.0f);
-    std::vector<float> out(kBlock * 2, 0.0f);
+    std::vector<float> out(kBlock * 2, 0.0f), in(kBlock * 2, 0.0f);
     std::size_t done = 0;
+    const std::size_t k1 = std::size_t(sc.keyAfterAt * kSr), k2 = std::size_t((sc.keyAfterAt + 0.5) * kSr);
     while (done < total) {
+        if (sc.keyAfter) {
+            // C#4 down, F#4 down while C#4 is held (legato), C#4 up, F#4 up.
+            const std::size_t k1up = k2 + std::size_t(0.05 * kSr), k2up = k2 + std::size_t(0.6 * kSr);
+            auto at = [&](std::size_t k) { return done <= k && k < done + kBlock; };
+            if (at(k1))   rig.bus.set(hem::ui::keyboardKeyParam(kAfterKey1), 1.0f);
+            if (at(k2))   rig.bus.set(hem::ui::keyboardKeyParam(kAfterKey2), 1.0f);
+            if (at(k1up)) rig.bus.set(hem::ui::keyboardKeyParam(kAfterKey1), 0.0f);
+            if (at(k2up)) rig.bus.set(hem::ui::keyboardKeyParam(kAfterKey2), 0.0f);
+        }
+        const float* inPtr = nullptr;
+        if (sc.inputNote) {
+            for (std::size_t i = 0; i < kBlock; ++i) {
+                const double t = double(done + i) / kSr - 0.2;
+                const double v = (t >= 0.0 && t < 1.0)
+                    ? 0.4 * std::exp(-t * 3.0) * std::sin(2.0 * 3.14159265358979 * 220.0 * t) : 0.0;
+                in[2 * i] = in[2 * i + 1] = float(v);
+            }
+            inPtr = in.data();
+        }
         std::fill(out.begin(), out.end(), 0.0f);
-        std::string s = rig.tick(out.data());
+        std::string s = rig.tick(out.data(), inPtr);
         if (!s.empty()) r.statusLine = s;
+        // A REC take lands when the transport leaves REC (as the app does).
+        if (auto t = hem::project::commitLiveTake(*rig.glue, rig.bus, rig.io->capture()); !t.empty()) r.statusLine = t;
+        if (sc.inputNote) rig.glue->settleForge(rig.bus);
         const std::size_t n = std::min(kBlock, total - done);
         for (std::size_t i = 0; i < n; ++i) {
             const float L = out[2 * i], R = out[2 * i + 1];
@@ -444,6 +574,14 @@ RenderResult render(const std::string& clipPath, const fs::path& scratch,
     }
     if (pressed && act.hold) input.release();
     r.after = fingerprint(rig);
+    // Leave REC so a take is committed, then count the clips again (the
+    // transport state recorded above is the one the control left).
+    if (rig.glue->transport().state() == hem::Transport::State::Recording) {
+        rig.bus.fire(ParamId::TransportStop);
+        rig.glue->sync(rig.bus);
+        hem::project::commitLiveTake(*rig.glue, rig.bus, rig.io->capture());
+        r.after.clips = fingerprint(rig).clips;
+    }
     if (act.type == Action::Type::Click)
         r.triggerConsumed = pressed;
     return r;
@@ -547,6 +685,8 @@ struct ControlInfo {
     hem::ui::Rect    rect{};
     bool             gate = false;   // held while pressed (piano keys)
     int              placements = 0;
+    hem::ui::ControlKind ckind = hem::ui::ControlKind::None;
+    float            radioValue = 0.0f;  // radio buttons: the value they select
 };
 
 std::vector<ControlInfo> uniqueControls() {
@@ -563,12 +703,206 @@ std::vector<ControlInfo> uniqueControls() {
             c.sprite = d.sprite;
             c.rect   = d.rect;
             c.gate   = hem::ui::controlKind(d) == hem::ui::ControlKind::Gate;
+            c.ckind  = hem::ui::controlKind(d);
+            c.radioValue = d.value;
         }
         ++c.placements;
     }
     std::vector<ControlInfo> v;
     for (auto& [k, c] : byParam) v.push_back(c);
     return v;
+}
+
+void clickRollGrid(Rig& r);
+
+// A one-note clip for the 1-Note Forger: 0.3 s of silence, then a 1.2 s
+// plucked A3 -- what a forger layer is made from.
+std::shared_ptr<hem::SourceBuffer> oneNoteClip() {
+    auto src = std::make_shared<hem::SourceBuffer>();
+    src->sampleRate = int(kSr); src->numChannels = 1;
+    src->channels.assign(1, std::vector<float>(std::size_t(1.5 * kSr), 0.0f));
+    for (std::size_t i = std::size_t(0.3 * kSr); i < src->channels[0].size(); ++i) {
+        const double t = double(i) / kSr - 0.3;
+        src->channels[0][i] = float(0.5 * std::exp(-t * 1.5) *
+            (std::sin(2 * 3.14159265358979 * 220.0 * t) + 0.5 * std::sin(4 * 3.14159265358979 * 220.0 * t)) / 1.5);
+    }
+    return src;
+}
+
+bool startsWith(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
+
+// The context a control is measured in (see Scenario). Every context here
+// is something a user does first: put notes in the roll, load a forger
+// layer, make a song in ACE-Step, record with a sound-card input.
+Scenario scenarioFor(const ControlInfo& c) {
+    Scenario sc;
+    const std::string& n = c.name;
+    auto addSetup = [&](std::function<void(Rig&)> f) {
+        auto prev = sc.setup;
+        sc.setup = [prev, f](Rig& r) { if (prev) prev(r); f(r); };
+    };
+    // A radio button that is already selected can only show what it does
+    // when something else was selected first.
+    if (c.ckind == hem::ui::ControlKind::Radio) {
+        hem::ui::ParamBus defaults;
+        if (defaults.get(c.param) == c.radioValue) {
+            const auto spec = hem::ui::paramSpec(c.param);
+            const float other = (c.radioValue != spec.min) ? spec.min : spec.max;
+            const ParamId p = c.param;
+            addSetup([p, other](Rig& r) { r.bus.set(p, other); r.glue->sync(r.bus); });
+            sc.label = "another choice selected first";
+        }
+    }
+    if (startsWith(n, "Piano.")) {
+        addSetup([](Rig& r) {
+            auto riff = hem::midi::defaultHemRiff();
+            for (std::size_t i = 0; i < riff.size(); ++i) riff[i].startTick += (i % 3 == 0) ? 37 : 0;   // played a bit loose
+            r.glue->setPianoRoll(std::move(riff));
+        });
+        sc.label = "piano roll holds a 2-bar test riff, played a bit loose";
+        if (c.ckind == hem::ui::ControlKind::Radio) {
+            // An editing tool: after choosing it, click one grid cell (D4,
+            // beat 2) the way the window's mouse does.
+            sc.afterAction = clickRollGrid;
+            sc.label += "; then one click on the note grid with this tool";
+        }
+    }
+    if (startsWith(n, "OneNote.") && n != "OneNote.RecordInput" && n != "OneNote.ForgeExportSfz") {
+        addSetup([](Rig& r) {
+            auto& tl = r.glue->timeline();
+            if (tl.numTracks() == 0) tl.addTrack("note");
+            tl.track(0).clips().clear();
+            hem::ClipPlacement pl; pl.lengthSamples = std::int64_t(1.5 * kSr);
+            tl.track(0).addClip(oneNoteClip(), pl, "note");
+            tl.rebuildSnapshot();
+        });
+        if (!startsWith(n, "OneNote.Layer")) {
+            addSetup([](Rig& r) { r.bus.fire(ParamId::OneNote_Layer1); r.glue->sync(r.bus); });
+            sc.label = "a one-note layer loaded";
+        } else {
+            sc.label = "track 1 holds one recorded note";
+        }
+        sc.keyAfter = true;
+        sc.keyAfterAt = 0.1;
+    }
+    if (n == "OneNote.RecordInput") {
+        sc.inputNote = true; sc.seconds = 3.0; sc.keyAfter = true; sc.keyAfterAt = 2.0;
+        sc.label = "the sound card plays one note; then two keys";
+    }
+    if (startsWith(n, "Riff.")) {
+        // A loose live riff on track 1: notes on 1/16s (off-beats too),
+        // each a little late, some a little out of tune, some ghost notes.
+        addSetup([](Rig& r) {
+            auto src = std::make_shared<hem::SourceBuffer>();
+            src->sampleRate = int(kSr); src->numChannels = 1;
+            src->channels.assign(1, std::vector<float>(std::size_t(2.2 * kSr), 0.0f));
+            const double late[8]  = {0.0, 0.021, 0.014, 0.033, 0.019, 0.027, 0.009, 0.031};
+            const double hz[8]    = {220.0, 261.63 * 1.012, 293.66, 329.63 * 0.985, 220.0, 196.0 * 1.01, 246.94, 261.63};
+            for (int k = 0; k < 16; ++k) {
+                const bool ghost = (k % 2) == 1;
+                const auto s0 = std::size_t((0.125 * k + late[k % 8]) * kSr);
+                for (std::size_t i = 0; s0 + i < src->channels[0].size() && i < std::size_t(0.6 * kSr); ++i) {   // rings out, no cut
+                    const double t = double(i) / kSr;
+                    src->channels[0][s0 + i] += float((ghost ? 0.05 : 0.45) * std::exp(-t * 12.0) *
+                        std::sin(2 * 3.14159265358979 * hz[k % 8] * t));
+                }
+            }
+            auto& tl = r.glue->timeline();
+            if (tl.numTracks() == 0) tl.addTrack("riff");
+            tl.track(0).clips().clear();
+            hem::ClipPlacement pl; pl.lengthSamples = src->frames();
+            tl.track(0).addClip(src, pl, "riff");
+            tl.rebuildSnapshot();
+            r.bus.set(ParamId::SessionKey, 21.0f);   // A minor
+            r.glue->sync(r.bus);
+        });
+        sc.label = "track 1 holds a loose, slightly out-of-tune riff";
+        if (n == "Riff.TransientSensitivity" || n == "Riff.WsolaSwing") {
+            addSetup([](Rig& r) { r.bus.set(ParamId::RiffRepair_WsolaQuantize, 1.0f); r.glue->sync(r.bus); });
+            sc.label += "; quantize at 100% (these two shape quantizing)";
+        } else if (n == "Riff.FormantLock") {
+            addSetup([](Rig& r) { r.bus.set(ParamId::RiffRepair_TdPsolaTune, 5.0f); r.glue->sync(r.bus); });
+            sc.label += "; tune +5 (formant lock shapes a pitch shift)";
+        } else if (n == "Riff.KeyScaleSnap") {
+            addSetup([](Rig& r) { r.bus.set(ParamId::RiffRepair_PitchCorrectionAmount, 1.0f); r.glue->sync(r.bus); });
+            sc.label += "; pitch correction on (key snap shapes it)";
+        }
+    }
+    if (startsWith(n, "Track.Vst3Slot")) sc.label = "plug-in picked: HemTestGain test effect (HEM_VST3_PICK)";
+    if (n == "Ace.ClearTags") {
+        addSetup([](Rig& r) { r.bus.fire(ParamId::Ace_PresetCountryTrap); r.glue->sync(r.bus); });
+        sc.label = "tags filled first (Country-Trap preset)";
+    }
+    if (startsWith(n, "Ace.Stem") && !startsWith(n, "Ace.StemBank")) {
+        addSetup([](Rig& r) {
+            r.bus.fire(ParamId::Ace_LaunchArrangementTask);
+            r.glue->sync(r.bus);
+            hem::project::dispatchFileCommands(*r.glue, r.bus, r.projectDir);
+        });
+        if (n.find(".Fader") != std::string::npos) {
+            // A stem fader drives its imported stem: import that stem first.
+            const int row = std::atoi(n.c_str() + 8) - 1;
+            addSetup([row](Rig& r) {
+                settleBackground(r);
+                r.bus.fire(static_cast<ParamId>(int(ParamId::Ace_Stem1_Import) + row * 2));
+                r.glue->sync(r.bus);
+                hem::project::dispatchFileCommands(*r.glue, r.bus, r.projectDir);
+            });
+            sc.label = "song made by the stand-in ACE server, this stem imported";
+        } else {
+            sc.label = "song made by the stand-in ACE server";
+        }
+    }
+    if (n == "Ace.ImportAll13Stems") {
+        addSetup([](Rig& r) {
+            r.bus.fire(ParamId::Ace_LaunchArrangementTask);
+            r.glue->sync(r.bus);
+            hem::project::dispatchFileCommands(*r.glue, r.bus, r.projectDir);
+        });
+        sc.label = "song made by the stand-in ACE server";
+    }
+    if (n == "Track.RecordArm" || (startsWith(n, "Mixer.Ch") && n.find("RecArm") != std::string::npos)) {
+        addSetup([](Rig& r) { r.bus.fire(ParamId::TransportRecord); r.glue->sync(r.bus); });
+        sc.inputNote = true;
+        sc.label = "recording, sound card playing a note";
+    }
+    if (n == "Transport.Loop") { sc.seconds = 12.8; sc.label = "rendered past the song end (12 s)"; }
+    if (n == "File.Open") {
+        // Something to open: a saved project with a second track.
+        addSetup([](Rig& r) {
+            r.glue->timeline().addTrack("saved second track");
+            r.bus.fire(ParamId::FileSave);
+            r.glue->sync(r.bus);
+            hem::project::dispatchFileCommands(*r.glue, r.bus, r.projectDir);
+            r.glue->timeline().clear();
+            r.glue->sync(r.bus);
+        });
+        sc.label = "a saved project is waiting in the folder";
+    }
+    if (n == "File.ImportStems") {
+        addSetup([](Rig& r) {
+            hem::project::WavBuffer w; w.sampleRate = 44100; w.numChannels = 1;
+            w.channels.assign(1, std::vector<float>(44100, 0.0f));
+            for (std::size_t i = 0; i < w.channels[0].size(); ++i)
+                w.channels[0][i] = float(0.3 * std::sin(2 * 3.14159265358979 * 330.0 * double(i) / 44100.0));
+            hem::project::writeWav(r.projectDir + "/stem_44k.wav", w, hem::project::WavFormat::Float32);
+        });
+        sc.label = "a 44.1 kHz WAV is waiting in the folder";
+    }
+    if (startsWith(n, "Beat.")) sc.seconds = 4.5;
+    return sc;
+}
+
+// The piano-roll grid cell a tool click lands on (D4 at beat 2).
+void clickRollGrid(Rig& r) {
+    hem::ui::PianoRollEditor ed;
+    const double colW = double(hem::ui::PianoRollEditor::kGridW) / (std::max(3840, int(r.glue->rollLoopTicks())) / 120);
+    const double x = hem::ui::PianoRollEditor::kGridX + 4.5 * colW;
+    const double y = hem::ui::PianoRollEditor::kGridY +
+                     (hem::ui::PianoRollEditor::kRows - 1 - (62 - ed.lowPitch()) + 0.5) * hem::ui::PianoRollEditor::kRowH;
+    ed.press(*r.glue, r.bus, x, y);
+    ed.move(*r.glue, x + 2 * colW, y);
+    ed.release();
 }
 
 // Measures ONE control and writes one result line to `outFile`. Runs inside a
@@ -586,6 +920,24 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
     // The beat pattern is 32 steps = 4 s at 120 BPM: a Beat-tab control is
     // rendered for a whole bar, or steps 17-32 would fall past the end.
     if (c.tab == hem::ui::Tab::BeatPianoRoll) seconds = std::max(seconds, 4.5);
+    // ACE-Step controls talk to a stand-in ACE server (in this process).
+    if (c.tab == hem::ui::Tab::AceStepStudio || c.param == ParamId::AceStep_LaunchFromTrack)
+        hem::test::fakeace::install();
+    // VST3 slot buttons pick the HemTestGain test effect when it was built.
+    if (startsWith(c.name, "Track.Vst3Slot")) {
+        for (const fs::path& cand : {fs::path("vst3_fixtures/HemTestGain.vst3"),
+                                    fs::path(selfPath()).parent_path() / "vst3_fixtures/HemTestGain.vst3"}) {
+            std::error_code ec;
+            if (fs::exists(cand, ec)) {
+#if defined(_WIN32)
+                _putenv_s("HEM_VST3_PICK", fs::absolute(cand).string().c_str());
+#else
+                setenv("HEM_VST3_PICK", fs::absolute(cand).string().c_str(), 1);
+#endif
+                break;
+            }
+        }
+    }
 
     std::string status, valuesTested, changes, other, note;
     int distinct = 0;
@@ -594,8 +946,8 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
         status = "METER";
         note = "display only";
     } else {
-        // One full measurement; `key` = hold C4 for the whole render.
-        auto measure = [&](bool key) {
+        // One full measurement in one context.
+        auto measure = [&](const Scenario& key) {
             status.clear(); valuesTested.clear(); changes.clear(); other.clear(); note.clear();
             distinct = 0;
             // PLAY is judged against a stopped baseline; everything else against PLAYING.
@@ -649,18 +1001,26 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
                     if (!r.finite) note = "NaN/Inf in output";
                 }
                 distinct = int(reps.size()) + (baselineMatched ? 0 : 1);
+                // A stepped control with only two positions is a switch: two
+                // sounds is all it can make.
+                const bool twoPosition = spec.known && spec.step > 0.0f &&
+                                         std::lround((spec.max - spec.min) / spec.step) == 1;
                 if (!anySound && !anyOther)      status = "NO EFFECT";
+                else if (twoPosition && anySound) { status = "WORKS"; note = "2-position switch: both positions sound different"; }
                 else if (!anySound && anyOther)  status = "WORKS";
                 else if (distinct >= 3)          status = "LIVE";
                 else                             status = "SWITCH-ONLY";
             } else {
                 Action a{Action::Type::Click, c.param, 1.0f, c.tab, c.rect, c.gate};
+                // Tap tempo sets the BPM from the gap between two taps.
+                if (c.param == ParamId::TransportTapTempo) a.repeatAfterMs = 500;
                 auto r = render(clipPath, scratch, a, seconds, key);
-                valuesTested = c.gate ? "press+hold" : "click";
+                valuesTested = c.gate ? "press+hold" : (a.repeatAfterMs > 0 ? "two taps 0.5 s apart" : "click");
                 const double d = diffDb(r.audio, baseline.audio);
                 changes = fmt1(d);
                 other = describeChange(r.before, r.after);
-                if (!r.statusLine.empty()) other += (other.empty() ? "" : "; ") + std::string("status: ") + r.statusLine;
+                if (!r.statusLine.empty() && r.statusLine != baseline.statusLine)
+                    other += (other.empty() ? "" : "; ") + std::string("status: ") + r.statusLine;
                 distinct = d > kThresh ? 2 : 1;
                 if (!r.finite) note = "NaN/Inf in output";
                 status = (d > kThresh || !other.empty()) ? "WORKS" : "NO EFFECT";
@@ -668,17 +1028,24 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
                     note += (note.empty() ? "" : "; ") + std::string("the app's mouse code did not take the click");
             }
         };
-        measure(false);
+        // The control's own context first, then (if it did nothing) with a
+        // key held, then with keys pressed after it.
+        const Scenario base = scenarioFor(c);
+        measure(base);
+        if (!base.label.empty()) note += (note.empty() ? "" : "; ") + std::string("context: ") + base.label;
         if (status == "NO EFFECT" || status == "SWITCH-ONLY") {
-            const std::string firstStatus = status;
-            const std::string firstChanges = changes;
-            measure(true);
+            const std::string firstStatus = status, firstChanges = changes, firstNote = note;
+            Scenario held = base;  held.keyHeld = true;
+            Scenario after = base; after.keyAfter = true;
+            measure(held);
+            std::string how = "measured with C4 held";
+            if (status == "NO EFFECT" || status == "SWITCH-ONLY") { measure(after); how = "measured with keys pressed after it"; }
             if (status == "NO EFFECT" || status == "SWITCH-ONLY") {
                 status = firstStatus;                 // report the plain result
-                note += (note.empty() ? "" : "; ") + std::string("also nothing with a key held");
                 changes = firstChanges;
+                note = firstNote + (firstNote.empty() ? "" : "; ") + "also nothing with a key held or pressed after";
             } else {
-                note += (note.empty() ? "" : "; ") + std::string("needs a sounding note: measured with C4 held");
+                note = firstNote + (firstNote.empty() ? "" : "; ") + "acts on a played note: " + how;
                 status = (status == "LIVE") ? "LIVE-WHEN key held" : "WORKS-WHEN key held";
             }
         }
@@ -835,8 +1202,8 @@ void testAudioThread(Report& rep, const std::string& clipPath, const fs::path& s
     rep.line("");
     rep.line("3. AUDIO THREAD — the rules: no memory grabs, no locks, finish on time");
 
-    struct Scenario { const char* name; bool record; };
-    for (const Scenario sc : {Scenario{"playing (beat + clip)", false}, Scenario{"recording (input armed)", true}}) {
+    struct RtCase { const char* name; bool record; };
+    for (const RtCase sc : {RtCase{"playing (beat + clip)", false}, RtCase{"recording (input armed)", true}}) {
         Rig rig(kSr, kBlock, clipPath, (scratch / (sc.record ? "rt_rec" : "rt_play")).string());
         std::vector<float> in(kBlock * 2, 0.0f), out(kBlock * 2, 0.0f);
         for (std::size_t i = 0; i < in.size(); ++i) in[i] = 0.1f * float(std::sin(double(i) * 0.05));
@@ -1032,12 +1399,13 @@ int main(int argc, char** argv) {
     testDrivers(rep);
 
     rep.line("");
-    rep.line("NOT CHECKED BY THIS HARNESS (needs the real window or a real plug-in):");
-    rep.line("  - turning knobs with the mouse: the click code lives inside the window loop and cannot be");
-    rep.line("    driven headless. Section 1 sets values directly, so it shows what the ENGINE does with");
-    rep.line("    in-between values, not whether the mouse can reach them.");
-    rep.line("  - loading a real VST3 plug-in: the host code has no function that opens a plug-in file,");
-    rep.line("    so there is nothing to call yet.");
+    rep.line("NOT CHECKED BY THIS HARNESS:");
+    rep.line("  - knob DRAGGING with the mouse: knobs/faders are set to 5 values directly (buttons and keys");
+    rep.line("    ARE clicked through the app's own mouse code). Dragging is proven in forge_verification.");
+    rep.line("  - third-party VST3 plug-ins: slot buttons are checked with the HemTestGain test effect only.");
+    rep.line("  - Steven's real ACE-Step server: ACE controls talk to a stand-in that answers like the");
+    rep.line("    documented ACE-Step 1.5 API. The real server, its models and its sound are not tested here.");
+    rep.line("  - real sound-card input: REC and REC INPUT are fed a generated note, not a USB sound card.");
     rep.line("");
     rep.line("TOTAL: " + std::to_string(rep.passes) + " PASS, " + std::to_string(rep.fails) + " FAIL, "
              + std::to_string(rep.infos) + " INFO");

@@ -24,7 +24,8 @@ namespace hem::dsp {
 //   keyScaleSnapAmount     -> how far the pitch is snapped to the key/scale
 //   pitchCorrectionAmount  -> master amount of the pitch correction
 //   fineTuneCents          -> fine offset in cents
-//   formantLock            -> keep formants under TD-PSOLA
+//   formantLock            -> 0..1: how much the instrument's body (formants)
+//                             stays put when the pitch moves (1 = fully)
 //   key                    -> 0..11 major, 12..23 minor (as SessionKey)
 //
 // All methods are offline (not the audio thread): they allocate.
@@ -37,7 +38,7 @@ struct RiffRepairParams {
     float keyScaleSnapAmount    = 1.0f;
     float pitchCorrectionAmount = 1.0f;
     float fineTuneCents         = 0.0f;
-    bool  formantLock           = true;
+    float formantLock           = 1.0f;
     int   key                   = 14;   // D minor
 };
 

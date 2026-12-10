@@ -250,6 +250,57 @@ void gate_RiffLabTransientSensitivity() {
           "low " + std::to_string(nLo) + " notes, high " + std::to_string(nHi) + " notes (8 strong + 8 ghost)");
 }
 
+void gate_RiffLabMelody() {
+    // A real riff has several notes. Three 0.5 s notes, each a little out
+    // of tune: A3 +0, C4 +25 cents, E4 -30 cents (A minor).
+    const double pi = 3.14159265358979;
+    const double hz[3] = {220.0, 261.63 * std::pow(2.0, 25.0 / 1200.0), 329.63 * std::pow(2.0, -30.0 / 1200.0)};
+    auto src = std::make_shared<hem::SourceBuffer>();
+    src->sampleRate = static_cast<int>(kSr); src->numChannels = 1;
+    src->channels.assign(1, std::vector<float>(static_cast<std::size_t>(1.5 * kSr), 0.0f));
+    for (std::size_t i = 0; i < src->channels[0].size(); ++i) {
+        const double t = static_cast<double>(i) / kSr;
+        const int k = std::min(2, static_cast<int>(t / 0.5));
+        const double tn = t - 0.5 * k;
+        src->channels[0][i] = static_cast<float>(0.4 * std::exp(-tn * 2.0) *
+            (std::sin(2 * pi * hz[k] * tn) + 0.3 * std::sin(4 * pi * hz[k] * tn)));
+    }
+    LabRig rig;
+    rig.bus.set(ParamId::SessionKey, 21.0f);    // A minor
+    rig.glue.timeline().clear();
+    hem::ClipPlacement pl; pl.lengthSamples = src->frames();
+    rig.glue.timeline().addClipToTrack(rig.glue.timeline().addTrack("melody"), src, pl, "melody");
+    rig.glue.sync(rig.bus);
+
+    auto noteHz = [&](const std::vector<float>& v, int k) { return pitchOf(v, 0.5 * k + 0.15); };
+    rig.knob(ParamId::RiffRepair_TdPsolaTune, 12.0f);
+    const auto up = rig.play(1.5);
+    bool octave = true;
+    std::string detail;
+    for (int k = 0; k < 3; ++k) {
+        const double f = noteHz(up, k);
+        octave = octave && std::fabs(1200.0 * std::log2(f / (2.0 * hz[k]))) < 15.0;
+        detail += std::to_string(static_cast<int>(f)) + " ";
+    }
+    check(octave, "Riff Lab TUNE on a 3-note riff: every note moves up an octave (not just one pitch)",
+          detail + "Hz (want " + std::to_string(static_cast<int>(2 * hz[0])) + " " +
+          std::to_string(static_cast<int>(2 * hz[1])) + " " + std::to_string(static_cast<int>(2 * hz[2])) + ")");
+
+    rig.knob(ParamId::RiffRepair_TdPsolaTune, 0.0f);
+    rig.knob(ParamId::RiffRepair_PitchCorrectionAmount, 1.0f);
+    const auto fixed = rig.play(1.5);
+    const double want[3] = {220.0, 261.63, 329.63};
+    bool tuned = true;
+    detail.clear();
+    for (int k = 0; k < 3; ++k) {
+        const double c = 1200.0 * std::log2(noteHz(fixed, k) / want[k]);
+        tuned = tuned && std::fabs(c) < 8.0;
+        detail += std::to_string(static_cast<int>(std::lround(c))) + " ";
+    }
+    check(tuned, "Riff Lab PITCH CORRECTION on a 3-note riff: each note pulled onto its own key note",
+          "cents off after: " + detail + "(before: 0 +25 -30)");
+}
+
 } // namespace
 
 void runRiffLabGates() {
@@ -257,6 +308,7 @@ void runRiffLabGates() {
     gate_RiffLabTune();
     gate_RiffLabSpeedAndQuantize();
     gate_RiffLabKeySnap();
+    gate_RiffLabMelody();
     gate_RiffLabTransientSensitivity();
     gate_RiffLabNeverStallsTheUi();
 }
