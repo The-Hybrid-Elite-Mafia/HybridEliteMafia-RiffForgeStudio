@@ -152,6 +152,16 @@ std::vector<std::uint8_t> HemProject::toBytes() const {
         appendBytes(p, v.state);
         emitChunk(out, "VST4", p);
     }
+
+    if (!params.empty()) {
+        std::vector<std::uint8_t> p;
+        appendLe32(p, static_cast<std::uint32_t>(params.size()));
+        for (const auto& [id, v] : params) {
+            appendLe32(p, static_cast<std::uint32_t>(id));
+            appendFloat(p, v);
+        }
+        emitChunk(out, "PARM", p);
+    }
     return out;
 }
 
@@ -252,6 +262,15 @@ HemProject HemProject::fromBytes(const std::vector<std::uint8_t>& bytes, bool* o
             v.wetMix = readFloat(bytes.data() + off); off += 4;
             if (!readBytes(bytes, off, v.state)) return HemProject{};
             p.vst3Slots.push_back(std::move(v));
+        } else if (std::memcmp(tag, "PARM", 4) == 0) {
+            if (off + 4 > payloadEnd) return HemProject{};
+            const std::uint32_t n = readLe32(bytes.data() + off); off += 4;
+            if (static_cast<std::size_t>(n) * 8u > payloadEnd - off) return HemProject{};
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const auto id = static_cast<std::int32_t>(readLe32(bytes.data() + off)); off += 4;
+                const float v = readFloat(bytes.data() + off); off += 4;
+                p.params.push_back({id, v});
+            }
         } else {
             // Unknown tag -- skip.
             off = payloadEnd;

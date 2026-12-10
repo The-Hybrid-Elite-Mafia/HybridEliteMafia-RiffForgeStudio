@@ -318,6 +318,18 @@ struct ParamSpec {
 // not exist.
 ParamSpec paramSpec(ParamId p) noexcept;
 
+// What a parameter means, for checks and documentation: its unit, which
+// part of the studio it belongs to, and whether changing loudness IS its
+// job (faders, trims, lane / stem / monitor levels). `known` is false for
+// ids without an entry -- the job harness fails if any control has none.
+struct ParamMeta {
+    const char* unit     = "";
+    const char* category = "";
+    bool        loudness = false;
+    bool        known    = false;
+};
+ParamMeta paramMeta(ParamId p) noexcept;
+
 // Knob/fader position 0..1 <-> parameter value (clamped, stepped).
 float toNormalized  (const ParamSpec& s, float value)      noexcept;
 float fromNormalized(const ParamSpec& s, float normalized) noexcept;

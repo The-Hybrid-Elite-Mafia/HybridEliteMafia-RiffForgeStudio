@@ -400,6 +400,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     // Monitor level: after the limiter, live output only, never bounced.
     const float monitor = (mode_ == Mode::Live) ? snap.monitorGain : 1.0f;
     if (!haveBusPrev_) {
+        for (std::size_t l = 0; l < prevLaneGain_.size(); ++l) prevLaneGain_[l] = beatCtl.laneGain[l];
         prevBeatL_ = beatL; prevBeatR_ = beatR; prevMaster_ = master;
         prevMonitor_ = monitor;
         haveBusPrev_ = true;
@@ -421,10 +422,17 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         const auto& row = bp.row(static_cast<hem::midi::DrumLane>(l));
         return !row.muted && (!anyLaneSolo || row.solo);
     };
+    // String Tension on the plucked lanes follows the same law as the
+    // keyboard (tighter = higher, 2^(t-0.5)); at the 0.5 default the lanes
+    // sound exactly as before (period factor 0.5).
+    const float laneTension = 0.5f * std::exp2(0.5f - std::clamp(snap.physTension, 0.0f, 1.0f));
     // One hit on lane `l` at velocity `vel`.
     const auto fireLane = [&](int l, float vel, std::int64_t stepIndex) {
         const auto i = static_cast<std::size_t>(l);
-        const float v = vel * beatCtl.laneGain[i];
+        // Row volume is the lane's output level (applied in the mix below),
+        // so velocity here is only the groove (accent, humanize, roll).
+        const float v = vel;
+        (void)i;
         const float f = beatCtl.lanePitch[i];
         switch (l) {
             case 0:  // 01 DEEP 808 SUB
@@ -432,16 +440,16 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
                                        forge.pitchEnvelope, v);
                 break;
             case 1:  // 02 TRAP HI-HATS: tight closed hat
-                glue_.hiHat().trigger(v, 0.045f / std::max(0.5f, f));
+                glue_.hiHat().trigger(v, 0.045f, f);   // row pitch tunes the metal
                 break;
             case 2:  // 03 BANJO ROLL
                 glue_.karplus().pluck(220.0f * f, snap.physHarmDrive, forge.pickPosition,
-                                      std::max(0.25f, snap.physTension), v,
+                                      laneTension, v,
                                       forge.exciterType, forge.fretBuzz);
                 break;
             case 3:  // 04 SLIDE GTR PERC: a short muted D3 slap, bright pick
                 glue_.slidePerc().pluck(146.83f * f, 0.85f, 0.18f,
-                                        std::max(0.25f, snap.physTension), v,
+                                        laneTension, v,
                                         0.6f, forge.fretBuzz);
                 break;
             case 4:  // 05 FIDDLE CHOP: bowed for one step, then the bow lifts
@@ -564,12 +572,17 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
             }
         }
 
+        // Each lane through its row volume (ramped across the chunk).
+        auto laneG = [&](int l) noexcept {
+            const auto k = static_cast<std::size_t>(l);
+            return prevLaneGain_[k] + (beatCtl.laneGain[k] - prevLaneGain_[k]) * invN * static_cast<float>(i);
+        };
         float mono = 0.0f;
-        mono += glue_.sub808().process();
-        mono += glue_.karplus().process();
-        mono += glue_.bowed().process();
-        mono += 0.35f * glue_.hiHat().process();
-        mono += 0.6f  * glue_.slidePerc().process();
+        mono += laneG(0) * glue_.sub808().process();
+        mono += laneG(2) * glue_.karplus().process();
+        mono += laneG(4) * glue_.bowed().process();
+        mono += 0.35f * laneG(1) * glue_.hiHat().process();
+        mono += 0.6f  * laneG(3) * glue_.slidePerc().process();
         mono *= 0.33f;
         // The piano roll plays the Instrument Forge sound on the beat bus.
         if (rollActive)
@@ -630,6 +643,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         outInterleaved[2 * i + 1] = r * monScratch_[i];
     }
 
+    for (std::size_t l = 0; l < prevLaneGain_.size(); ++l) prevLaneGain_[l] = beatCtl.laneGain[l];
     prevBeatL_  = beatL;
     prevBeatR_  = beatR;
     prevMaster_ = master;

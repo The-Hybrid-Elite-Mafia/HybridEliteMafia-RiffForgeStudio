@@ -42,9 +42,11 @@ void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, f
     // attack; the impulse gives a sharp, hollow pick.
     std::mt19937 rng(0xC0FFEEu + static_cast<std::uint32_t>(len));
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    // Picking right AT the end of the string would cancel everything (the
+    // two reflections are identical): keep the pick 2% away from each end.
+    const double pick = std::clamp(static_cast<double>(pickPosition), 0.02, 0.98);
     const std::size_t pickOffset =
-        std::max<std::size_t>(1, static_cast<std::size_t>(
-            static_cast<double>(pickPosition) * static_cast<double>(len)));
+        std::max<std::size_t>(1, static_cast<std::size_t>(pick * static_cast<double>(len)));
     seed_.resize(len);
     for (std::size_t i = 0; i < len; ++i) {
         const float noise   = dist(rng);
@@ -122,84 +124,104 @@ void BowedString::setSampleRate(double sr) {
 
 void BowedString::reserveLines() {
     const auto maxLen = static_cast<std::size_t>(
-        std::ceil(sampleRate_ / static_cast<double>(kMinPitchHz))) + 8;
-    upper_.reserve(maxLen);
-    lower_.reserve(maxLen);
+        std::ceil(sampleRate_ / static_cast<double>(kMinPitchHz))) + 16;
+    neck_.assign(maxLen, 0.0f);
+    bridge_.assign(maxLen, 0.0f);
+    writeIdx_ = 0;
+}
+
+float BowedString::readLine(const std::vector<float>& line, std::size_t writeIdx, double delay) const noexcept {
+    const std::size_t cap = line.size();
+    const double d = std::clamp(delay, 1.0, static_cast<double>(cap - 2));
+    const auto whole = static_cast<std::size_t>(d);
+    const float frac = static_cast<float>(d - static_cast<double>(whole));
+    const std::size_t i0 = (writeIdx + cap - whole) % cap;
+    const std::size_t i1 = (i0 + cap - 1) % cap;
+    return line[i0] + frac * (line[i1] - line[i0]);
+}
+
+void BowedString::setPitch(float pitchHz) noexcept {
+    pitchHz = std::max(pitchHz, kMinPitchHz);
+    // One period of loop delay, less what the bridge low-pass and the two
+    // one-sample read/write steps add.
+    const double f = static_cast<double>(pitchHz);
+    const double w = 2.0 * std::numbers::pi * f / sampleRate_;
+    const double p = static_cast<double>(lossPole_);
+    // Phase delay of y = (1-p) x + p y[-1] at f.
+    const double lpLag = std::atan2(p * std::sin(w), 1.0 - p * std::cos(w)) / w;
+    const double loop = std::max(4.0, sampleRate_ / f - lpLag - 2.0);
+    constexpr double kBowPos = 0.127236;          // bow 1/8 of the way from the bridge
+    bridgeDelay_ = loop * kBowPos * 0.5;
+    neckDelay_   = loop * (1.0 - kBowPos) * 0.5;
 }
 
 void BowedString::bow(float pitchHz, float bowForce, float bowVelocity, float velocity) noexcept {
     velocity_ = std::clamp(velocity, 0.0f, 1.0f);
-    pitchHz = std::max(pitchHz, kMinPitchHz);
-    const double period = sampleRate_ / static_cast<double>(pitchHz);
-    const std::size_t total = std::clamp<std::size_t>(
-        static_cast<std::size_t>(std::round(period)), 8, upper_.capacity());
-    upper_.assign(total, 0.0f);
-    lower_.assign(total, 0.0f);
-    nutIdx_      = 0;
-    bridgeIdx_   = total - 1;
-    bowForce_    = std::clamp(bowForce,    0.0f, 1.0f);
-    bowVelocity_ = std::clamp(bowVelocity, 0.0f, 1.0f);
-    bridgeFilter_.setSampleRate(sampleRate_);
-    bridgeFilter_.set(BiquadMode::LowPass, pitchHz * 6.0f, 0.707f);
-    bridgeFilter_.reset();   // a new bow stroke starts from a still string
+    const float force = std::clamp(bowForce, 0.0f, 1.0f);
+    const float speed = std::clamp(bowVelocity, 0.0f, 1.0f);
+    slope_     = 5.0f - 4.0f * force;                       // more pressure = flatter curve = more grip
+    maxBowVel_ = (0.03f + 0.2f * velocity_) * (0.5f + speed);
+    std::fill(neck_.begin(), neck_.end(), 0.0f);           // a new stroke starts from a still string
+    std::fill(bridge_.begin(), bridge_.end(), 0.0f);
+    writeIdx_ = 0;
+    lossY_    = 0.0f;
+    lossPole_ = 0.6f;
+    dcX_ = dcY_ = 0.0f;
+    dcR_ = static_cast<float>(1.0 - 2.0 * std::numbers::pi * 10.0 / sampleRate_);
+    setPitch(pitchHz);
+    bowEnv_   = 0.0f;
+    bowRamp_  = static_cast<float>(1.0 / (0.02 * sampleRate_));   // 20 ms bow attack
     releaseGain_ = 1.0f;
     releasing_   = false;
-    active_ = true;
-}
-
-void BowedString::setPitch(float pitchHz) noexcept {
-    if (!active_) return;
-    pitchHz = std::max(pitchHz, kMinPitchHz);
-    const double period = sampleRate_ / static_cast<double>(pitchHz);
-    const std::size_t total = std::clamp<std::size_t>(
-        static_cast<std::size_t>(std::round(period)), 8, upper_.capacity());
-    if (total == upper_.size()) return;
-    // Shorten or lengthen both travelling-wave lines at the bridge end;
-    // new slots start still. Within the reserved capacity: no allocation.
-    upper_.resize(total, 0.0f);
-    lower_.resize(total, 0.0f);
-    bridgeIdx_ = total - 1;
-    bridgeFilter_.set(BiquadMode::LowPass, pitchHz * 6.0f, 0.707f);
+    active_      = true;
 }
 
 void BowedString::release() noexcept {
     if (!active_ || releasing_) return;
     releasing_ = true;
-    // Exponential fade reaching -80 dB after kReleaseSeconds.
     const double n = static_cast<double>(kReleaseSeconds) * sampleRate_;
     releaseCoeff_ = static_cast<float>(std::pow(1.0e-4, 1.0 / std::max(1.0, n)));
 }
 
 float BowedString::process() noexcept {
-    if (!active_ || upper_.empty()) return 0.0f;
-    const float bowContactIn = upper_[bridgeIdx_ / 2] + lower_[bridgeIdx_ / 2];
-    // A lifted bow puts no more energy into the string.
-    const float dv = releasing_ ? 0.0f : (bowVelocity_ - bowContactIn);
-    // Nonlinear slip-stick friction (compact approximation).
-    const float absDv = std::fabs(dv);
-    const float coeff = (absDv < 0.01f) ? 1.0f : (0.5f + 0.5f / (1.0f + absDv * 8.0f));
-    const float bowSignal = coeff * dv * bowForce_;
+    if (!active_ || neck_.empty()) return 0.0f;
+    bowEnv_ = releasing_ ? std::max(0.0f, bowEnv_ - bowRamp_) : std::min(1.0f, bowEnv_ + bowRamp_);
+    const float bowVel = maxBowVel_ * bowEnv_;
 
-    upper_[bridgeIdx_ / 2] += bowSignal * 0.5f;
-    lower_[bridgeIdx_ / 2] += bowSignal * 0.5f;
+    // Waves arriving back at the bow from each end (inverted on reflection;
+    // the bridge side loses a little treble each trip).
+    const float fromBridge = readLine(bridge_, writeIdx_, 2.0 * bridgeDelay_);
+    const float fromNeck   = readLine(neck_,   writeIdx_, 2.0 * neckDelay_);
+    lossY_ = (1.0f - lossPole_) * fromBridge + lossPole_ * lossY_;
+    const float bridgeRefl = -0.995f * lossY_;
+    const float nutRefl    = -fromNeck;
 
-    // Propagate.
-    const float bridgeIn = bridgeFilter_.process(-upper_[bridgeIdx_]);
-    const float nutIn    = -lower_[nutIdx_];
-    for (std::size_t i = upper_.size() - 1; i > 0; --i) upper_[i] = upper_[i - 1];
-    upper_[nutIdx_] = nutIn;
-    for (std::size_t i = 0; i + 1 < lower_.size(); ++i) lower_[i] = lower_[i + 1];
-    lower_[bridgeIdx_] = bridgeIn;
+    // Stick-slip friction at the bow.
+    const float stringVel = bridgeRefl + nutRefl;
+    const float velDiff   = bowVel - stringVel;
+    const float y  = std::fabs((velDiff + 0.001f) * slope_) + 0.75f;
+    const float y2 = y * y;
+    const float fr = std::min(1.0f, 1.0f / (y2 * y2));        // (|x| + 0.75)^-4
+    const float newVel = velDiff * fr;
 
+    const std::size_t cap = neck_.size();
+    writeIdx_ = (writeIdx_ + 1) % cap;
+    neck_[writeIdx_]   = bridgeRefl + newVel;
+    bridge_[writeIdx_] = nutRefl + newVel;
+
+    // Output: the wave at the bridge, DC-blocked (10 Hz), at about the
+    // plucked string's level.
+    const float raw = fromBridge * 0.6f * velocity_;
+    dcY_ = raw - dcX_ + dcR_ * dcY_;
+    dcX_ = raw;
+    float out = dcY_;
     if (releasing_) {
         releaseGain_ *= releaseCoeff_;
         if (releaseGain_ < 1.0e-4f) { active_ = false; releasing_ = false; return 0.0f; }
-        return bridgeIn * 0.5f * releaseGain_ * velocity_;
+        out *= releaseGain_;
     }
-    return bridgeIn * 0.5f * velocity_;
+    return out;
 }
-
-// ---- Sub808 ---------------------------------------------------------------
 
 void Sub808::trigger(float pitchHz, float subWeight, float drive, float pitchEnvAmount,
                      float velocity) noexcept {
@@ -236,8 +258,9 @@ float Sub808::process() noexcept {
 
 // ---- HiHat ---------------------------------------------------------------
 
-void HiHat::trigger(float velocity, float decaySeconds) noexcept {
+void HiHat::trigger(float velocity, float decaySeconds, float pitchRatio) noexcept {
     amp_    = std::clamp(velocity, 0.0f, 1.25f);
+    pitch_  = std::clamp(pitchRatio, 0.25f, 4.0f);
     const double tau = std::max(0.005, static_cast<double>(decaySeconds));
     decay_  = static_cast<float>(std::exp(-1.0 / (tau * sampleRate_)));
     active_ = true;
@@ -250,7 +273,7 @@ float HiHat::process() noexcept {
     const float inv = static_cast<float>(1.0 / sampleRate_);
     float sum = 0.0f;
     for (int i = 0; i < 6; ++i) {
-        phase_[i] += kHz[i] * 8.0f * inv;   // up an octave x3: a bright, tight hat
+        phase_[i] += kHz[i] * 8.0f * pitch_ * inv;   // up an octave x3: a bright, tight hat
         if (phase_[i] >= 1.0f) phase_[i] -= 1.0f;
         sum += (phase_[i] < 0.5f) ? 1.0f : -1.0f;
     }

@@ -122,6 +122,12 @@ private:
     Biquad                         body_{};
     float                          glideCoeff_ = 0.0f;   // per-sample slew
     float                          lastHz_     = 55.0f;
+    bool                           havePrev_   = false;  // a note was played before (something to glide from)
+    std::uint64_t                  now_        = 0;      // samples processed (note timing)
+    std::uint64_t                  lastOnAt_   = 0;      // when the last note started
+    float                          satDrive_   = 1.0f;   // Saturation: pre-gain into tanh
+    float                          satMakeup_  = 1.0f;   // and the level make-up after it
+    float                          lastSat_    = 0.0f;
     bool                           bodyDirty_  = true;
     double                         vibPhase_   = 0.0;   // vibrato LFO, 0..1
 };

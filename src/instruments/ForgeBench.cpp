@@ -122,11 +122,15 @@ ForgedPatch ForgeBench::build(const std::array<std::vector<float>, kSlots>& laye
                 // the loop start, so the jump back is seamless.
                 const std::int64_t X = std::min<std::int64_t>({(le - ls) / 2, ls,
                     static_cast<std::int64_t>(0.02 * sampleRate)});
+                // Linear (equal-gain) fade: the two ends of a loop are the
+                // same note a few periods apart, so they add in phase. An
+                // equal-power (sqrt) fade would bump the level ~3 dB every
+                // pass through the loop -- a wobble on every held note.
                 for (std::int64_t k = 0; k < X; ++k) {
                     const float w = static_cast<float>(k + 1) / static_cast<float>(X + 1);
                     const auto dst = static_cast<std::size_t>(le - X + k);
                     const auto src = static_cast<std::size_t>(ls - X + k);
-                    x[dst] = x[dst] * std::sqrt(1.0f - w) + x[src] * std::sqrt(w);
+                    x[dst] = x[dst] * (1.0f - w) + x[src] * w;
                 }
             }
         }

@@ -49,7 +49,89 @@ std::vector<std::int64_t> RiffRepair::onsets(const float* in, std::size_t n,
     // Knob 0 -> few onsets (sensitivity 2.5), 1 -> many (sensitivity 1.05).
     // Knob 0 -> only clear, strong attacks (2.5); 1 -> soft ghost notes too (0.7).
     const float sens = 2.5f - 1.8f * std::clamp(p.transientSensitivity, 0.0f, 1.0f);
-    return onset_.detect(in, n, sens);
+    std::vector<std::int64_t> raw = onset_.detect(in, n, sens);
+    // A note that stops short also splashes the spectrum; that is the END
+    // of a note, not a new one. Drop an "onset" after which the sound falls
+    // away to a quarter of what it was (-12 dB) -- a real note, even a
+    // quiet ghost note riding on a louder one's tail, never does.
+    const auto rmsOf = [&](std::int64_t a, std::int64_t b) {
+        a = std::clamp<std::int64_t>(a, 0, static_cast<std::int64_t>(n));
+        b = std::clamp<std::int64_t>(b, 0, static_cast<std::int64_t>(n));
+        double e = 0.0;
+        for (std::int64_t i = a; i < b; ++i) e += static_cast<double>(in[i]) * static_cast<double>(in[i]);
+        return b > a ? std::sqrt(e / static_cast<double>(b - a)) : 0.0;
+    };
+    const auto ms = [&](double m) { return static_cast<std::int64_t>(m * 0.001 * sr_); };
+    std::vector<std::int64_t> out;
+    out.reserve(raw.size());
+    for (const auto o : raw) {
+        const double before = rmsOf(o - ms(4.0), o);           // the moment just before
+        const double after  = rmsOf(o + ms(2.0), o + ms(12.0));
+        if (!(before > 1.0e-6 && after < 0.25 * before)) out.push_back(o);
+    }
+    return out;
+}
+
+std::vector<float> RiffRepair::stretchKeepAttacks(const float* in, std::size_t n, double stretch,
+                                                  const RiffRepairParams& p) {
+    const auto total = static_cast<std::int64_t>(std::llround(static_cast<double>(n) * stretch));
+    std::vector<float> out(static_cast<std::size_t>(std::max<std::int64_t>(total, 1)), 0.0f);
+    // Note boundaries: just before each attack (keep the pick noise).
+    const auto preRoll = static_cast<std::int64_t>(0.005 * sr_);
+    std::vector<std::int64_t> b{0};
+    for (auto o : onsets(in, n, p)) {
+        const std::int64_t s = o - preRoll;
+        // A cut needs a whole note on each side (20 ms at least).
+        if (s >= b.back() + 4 * preRoll && s < static_cast<std::int64_t>(n)) b.push_back(s);
+    }
+    b.push_back(static_cast<std::int64_t>(n));
+
+    const std::size_t frame = wsola_.frameSize();
+    const auto fadeIn  = static_cast<std::int64_t>(0.001 * sr_);
+    const auto fadeOut = static_cast<std::int64_t>(0.004 * sr_);
+    for (std::size_t i = 0; i + 1 < b.size(); ++i) {
+        const std::int64_t d0 = std::llround(static_cast<double>(b[i]) * stretch);
+        const std::int64_t d1 = (i + 2 < b.size()) ? std::llround(static_cast<double>(b[i + 1]) * stretch) : total;
+        const std::int64_t want = d1 - d0;
+        if (want <= 0) continue;
+        // The note plus a frame of silence, so WSOLA runs to the note's end.
+        std::vector<float> seg(in + b[i], in + b[i + 1]);
+        seg.resize(seg.size() + frame, 0.0f);
+        std::vector<float> y = wsola_.process(seg.data(), seg.size(), static_cast<float>(stretch));
+        const std::int64_t len = std::min<std::int64_t>(want, static_cast<std::int64_t>(y.size()));
+        // Overlap-add smears a sudden drop (a note cut short) into a few
+        // copies a grain apart -- little ghost blips after the note. Make
+        // the stretched note follow the original's loudness contour,
+        // stretched in time: 5 ms RMS in vs out, gain capped at +2 dB.
+        {
+            const std::size_t sn = seg.size(), yn = y.size();
+            std::vector<double> ci(sn + 1, 0.0), co(yn + 1, 0.0);
+            for (std::size_t k = 0; k < sn; ++k) ci[k + 1] = ci[k] + static_cast<double>(seg[k]) * static_cast<double>(seg[k]);
+            for (std::size_t k = 0; k < yn; ++k) co[k + 1] = co[k] + static_cast<double>(y[k]) * static_cast<double>(y[k]);
+            const auto h = static_cast<std::int64_t>(0.0025 * sr_);
+            auto rmsAt = [h](const std::vector<double>& c, std::int64_t at) {
+                const std::int64_t n2 = static_cast<std::int64_t>(c.size()) - 1;
+                const std::int64_t a = std::clamp<std::int64_t>(at - h, 0, n2), e = std::clamp<std::int64_t>(at + h, 0, n2);
+                return e > a ? std::sqrt((c[static_cast<std::size_t>(e)] - c[static_cast<std::size_t>(a)]) / static_cast<double>(e - a)) : 0.0;
+            };
+            double gs = 1.0;
+            const double smooth = 1.0 - std::exp(-1.0 / (0.001 * sr_));
+            for (std::int64_t k = 0; k < len; ++k) {
+                const double ein  = rmsAt(ci, std::llround(static_cast<double>(k) / stretch));
+                const double eout = rmsAt(co, k);
+                const double g = (eout > 1.0e-9) ? std::min(1.25, ein / eout) : 1.0;
+                gs += (g - gs) * smooth;
+                y[static_cast<std::size_t>(k)] *= static_cast<float>(gs);
+            }
+        }
+        for (std::int64_t k = 0; k < len; ++k) {
+            float g = 1.0f;
+            if (i > 0 && k < fadeIn) g = static_cast<float>(k) / static_cast<float>(fadeIn);
+            if (i + 2 < b.size() && len - k <= fadeOut) g *= static_cast<float>(len - k) / static_cast<float>(fadeOut);
+            out[static_cast<std::size_t>(d0 + k)] += y[static_cast<std::size_t>(k)] * g;
+        }
+    }
+    return out;
 }
 
 std::vector<float> RiffRepair::quantize(const float* in, std::size_t n, double bpm,
@@ -57,10 +139,13 @@ std::vector<float> RiffRepair::quantize(const float* in, std::size_t n, double b
     if (!in || n == 0) return {};
     const float speed = std::clamp(p.speed, 0.25f, 4.0f);
 
-    // 1. Global time-stretch. Speed 2 = twice as fast = half the length,
-    // so the stretch factor (output/input length) is 1/speed.
+    // 1. Time-stretch. Speed 2 = twice as fast = half the length, so the
+    // stretch factor (output/input length) is 1/speed. Each note is
+    // stretched on its own, starting at its attack: one WSOLA pass over
+    // the whole riff would copy every attack into the grains around it
+    // (a slowed riff then flams each note and moves it ~40 ms early).
     std::vector<float> work =
-        (std::fabs(speed - 1.0f) > 1.0e-4f) ? wsola_.process(in, n, 1.0f / speed)
+        (std::fabs(speed - 1.0f) > 1.0e-4f) ? stretchKeepAttacks(in, n, 1.0 / static_cast<double>(speed), p)
                                             : std::vector<float>(in, in + n);
     if (work.empty()) return work;
 

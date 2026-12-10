@@ -44,6 +44,23 @@ jobs:
           name: harness-out-linux
           path: harness-out/
           if-no-files-found: warn
+      # Job harness (tests/job_harness.cpp): does every control do ITS job,
+      # measured against a formula? Then the fault-injection build: five
+      # controls deliberately broken -- it must catch every one.
+      - name: job_harness
+        run: ./build/job_harness --out job-out
+      - name: job_harness fault injection (must catch all 5)
+        if: always()
+        run: ./build/job_harness --inject-faults --out job-out-faults
+      - name: Upload job harness report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-out-linux
+          path: |
+            job-out/
+            job-out-faults/
+          if-no-files-found: warn
 
   # The same suite again with the compiler watching for data races between
   # the audio and UI threads, and for memory errors.

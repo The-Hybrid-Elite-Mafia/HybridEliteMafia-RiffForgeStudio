@@ -44,6 +44,23 @@ void KeyboardSynth::setParams(const ForgeParams& p) noexcept {
                 ? 1.0f
                 : 1.0f - std::exp(-1.0f / (glideSec * static_cast<float>(sr_)));
     if (bodyChanged || bodyDirty_) recomputeBody();
+    // Saturation: drive into tanh, then make the level back up so the knob
+    // adds harmonics instead of just turning the sound up. The make-up is
+    // set so a -20 dBFS sine keeps its loudness (RMS) at any setting.
+    const float sat = std::clamp(p_.subSaturation, 0.0f, 1.0f);
+    if (sat != lastSat_) {
+        lastSat_  = sat;
+        satDrive_ = 1.0f + 29.0f * sat;
+        constexpr int kSteps = 64;
+        constexpr double kRef = 0.1;
+        double eIn = 0.0, eOut = 0.0;
+        for (int i = 0; i < kSteps; ++i) {
+            const double x = kRef * std::sin(2.0 * 3.14159265358979 * (i + 0.5) / kSteps);
+            const double y = std::tanh(x * static_cast<double>(satDrive_)) / static_cast<double>(satDrive_);
+            eIn += x * x; eOut += y * y;
+        }
+        satMakeup_ = static_cast<float>(std::sqrt(eIn / std::max(eOut, 1e-30)));
+    }
 }
 
 int KeyboardSynth::pickVoice() noexcept {
@@ -56,10 +73,15 @@ int KeyboardSynth::pickVoice() noexcept {
 
 void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     velocity = std::clamp(velocity, 0.0f, 1.0f);
-    // Legato = another key is still down (even if its plucked string has
-    // already died away).
-    bool legato = false;
-    for (const auto& o : voices_) legato = legato || o.held;
+    // Glide is for one line played note after note: legato = a new note
+    // while ONE other key is still down (even if its plucked string has
+    // already died away), pressed a moment (60 ms+) after it. Notes of a
+    // chord or a strum start together and never swoop from each other.
+    int held = 0;
+    for (const auto& o : voices_) held += o.held ? 1 : 0;
+    const bool chordNote = havePrev_ && (now_ - lastOnAt_) < static_cast<std::uint64_t>(0.06 * sr_);
+    const bool legato = held == 1 && !chordNote;
+    lastOnAt_ = now_;
     const int idx = pickVoice();
     Voice& v = voices_[static_cast<std::size_t>(idx)];
     v.ks.stop(); v.bow.stop(); v.sub.stop();
@@ -69,7 +91,9 @@ void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     v.targetHz = midiToHz(midiNote);
     // The 808 always slides from the last note; string and fiddle only
     // when this key is pressed while another is still held.
-    const bool slide = glideCoeff_ < 1.0f && (p_.mode == 2 || legato);
+    // Glide needs a note to come from: the very first note starts in place.
+    const bool slide = havePrev_ && !chordNote && glideCoeff_ < 1.0f && (p_.mode == 2 || legato);
+    havePrev_ = true;
     v.curHz    = slide ? lastHz_ : v.targetHz;
     v.startHz  = v.targetHz;
     v.lastSetHz = 0.0f;
@@ -112,6 +136,7 @@ void KeyboardSynth::allNotesOff() noexcept {
 }
 
 float KeyboardSynth::process() noexcept {
+    ++now_;
     // Live pitch: wheel (+-2 semitones) plus mod-wheel vibrato.
     float mult = 1.0f;
     const float bend = std::clamp(p_.pitchBend, -1.0f, 1.0f) * 2.0f;
@@ -159,7 +184,7 @@ float KeyboardSynth::process() noexcept {
     // sat == 0 is the clean sum bit for bit.
     const float sat = std::clamp(p_.subSaturation, 0.0f, 1.0f);
     if (sat > 0.0f) {
-        const float driven = std::tanh(sum * (1.0f + 10.0f * sat));
+        const float driven = std::tanh(sum * satDrive_) / satDrive_ * satMakeup_;
         sum = (1.0f - sat) * sum + sat * driven;
     }
 

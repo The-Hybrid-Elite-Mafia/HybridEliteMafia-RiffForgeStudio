@@ -66,3 +66,22 @@ jobs:
           name: harness-out-windows
           path: harness-out/
           if-no-files-found: warn
+      # Job harness: every control checked for its job, then the
+      # fault-injection build (must catch all 5 planted faults).
+      - name: job_harness
+        if: always()
+        shell: pwsh
+        run: .\build\job_harness.exe --out job-out
+      - name: job_harness fault injection (must catch all 5)
+        if: always()
+        shell: pwsh
+        run: .\build\job_harness.exe --inject-faults --out job-out-faults
+      - name: Upload job harness report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: job-out-windows
+          path: |
+            job-out/
+            job-out-faults/
+          if-no-files-found: warn

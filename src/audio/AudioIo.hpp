@@ -143,6 +143,8 @@ private:
     // themselves soloed.
     bool                   anySolo_ = false;
     float                  prevBeatL_ = 0.0f, prevBeatR_ = 0.0f;
+    // Beat Forge row volumes (output gain per lane), last chunk's values for a click-free ramp.
+    std::array<float, 5> prevLaneGain_{1.0f, 1.0f, 1.0f, 1.0f, 1.0f};
     float                  prevMaster_ = 0.0f;
     float                  prevMonitor_ = 1.0f;
     float                  prevReverbRet_ = 0.0f, prevDelayRet_ = 0.0f;

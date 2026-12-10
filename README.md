@@ -54,6 +54,17 @@ through WASAPI.
   cannot extract) and puts it on a track at Bar 1; IMPORT ALL; the stem
   faders drive those tracks; the bank buttons swap rows 1-7 / 8-13.
 
+**Every control is checked for its JOB, not just for "it changed
+something":** `job_harness` moves all 363 controls (520 on screen) through
+their real ranges and measures the result against a formula -- pitch in
+cents, timing in ms, level in dB against the fader taper, EQ curves,
+pan law, ADSR shape, swing/humanize/quantize timing, what lands in the
+saved file. It also flags any knob that only makes things louder
+(GAIN_ONLY_FAKE), snaps to its ends, or does nothing. A fault-injection
+run breaks five controls on purpose to prove it catches each kind.
+Results: `job-out/rifforge_job_audit.json` and `controls_job_matrix.csv`
+(CI artifacts `job-out-linux` / `job-out-windows`).
+
 Not proven yet: the real ACE-Step server (tests use a stand-in that
 answers like the documented API), third-party plug-ins beyond the test
 effect, and Steven's own sound card.

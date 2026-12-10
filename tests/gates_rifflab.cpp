@@ -229,15 +229,22 @@ void gate_RiffLabNeverStallsTheUi() {
 
 void gate_RiffLabTransientSensitivity() {
     // Loud notes on the beat with quiet ghost notes between them: the
-    // sensitivity knob decides whether the ghosts count as notes.
+    // sensitivity knob decides whether the ghosts count as notes. Each note
+    // rings on until the next one (2 ms fade): an earlier version cut the
+    // loud notes off dead at 110 ms, and the detector's hits on those cuts
+    // were being counted as the ghost notes.
     const double pi = 3.14159265358979;
     std::vector<float> x(static_cast<std::size_t>(2.0 * kSr), 0.0f);
+    const auto len  = static_cast<std::size_t>(0.124 * kSr);
+    const auto fade = static_cast<std::size_t>(0.002 * kSr);
     for (int k = 0; k < 16; ++k) {
         const double amp = (k % 2 == 0) ? 0.6 : 0.06;          // ghost = -20 dB
         const auto s0 = static_cast<std::size_t>(0.125 * k * kSr);
-        for (std::size_t i = 0; s0 + i < x.size() && i < static_cast<std::size_t>(0.11 * kSr); ++i) {
+        for (std::size_t i = 0; s0 + i < x.size() && i < len; ++i) {
             const double t = static_cast<double>(i) / kSr;
-            x[s0 + i] += static_cast<float>(amp * std::exp(-t * 20.0) * std::sin(2 * pi * 330.0 * t));
+            double g = amp * std::exp(-t * 20.0);
+            if (len - i < fade) g *= static_cast<double>(len - i) / static_cast<double>(fade);
+            x[s0 + i] += static_cast<float>(g * std::sin(2 * pi * 330.0 * t));
         }
     }
     hem::dsp::RiffRepair r; r.init(kSr);

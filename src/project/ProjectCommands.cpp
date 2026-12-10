@@ -46,6 +46,18 @@ std::string timestampedName(const std::string& stem, const std::string& ext) {
     return stem + "_" + buf + ext;
 }
 
+// A control whose value is part of the project (not a button, key or
+// a live capture switch).
+bool isSavedSetting(hem::ui::ParamId id) {
+    using hem::ui::ParamId;
+    using hem::ui::ParamType;
+    if (id == ParamId::None || id == ParamId::Track_RecordArm || id == ParamId::OneNote_RecordInput) return false;
+    const auto spec = hem::ui::paramSpec(id);
+    if (!spec.known) return false;
+    return spec.type == ParamType::Toggle || spec.type == ParamType::Continuous ||
+           spec.type == ParamType::Stepped || spec.type == ParamType::Radio;
+}
+
 HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                             const std::string& clipsDir,
                             const std::string& clipsRelPrefix) {
@@ -90,6 +102,15 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
             p.audioClips.push_back(std::move(ce));
             ++ci;
         }
+    }
+    // Every saved control setting: mixer, beat pads and rows, knobs and
+    // switches. Buttons, keys and the live REC-input switch are not settings.
+    for (int id = 0; id < 2048; ++id) {
+        const auto pid = static_cast<hem::ui::ParamId>(id);
+        if (!isSavedSetting(pid)) continue;
+        const float v = bus.get(pid);
+        if (pid == hem::ui::ParamId::Phys_Mode && v >= 2.5f) continue;   // forged layers are not in the file
+        p.params.push_back({id, v});
     }
     // The piano roll travels as a MIDI clip (not tied to a track).
     if (!glue.pianoRoll().empty()) {
@@ -336,6 +357,11 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         if (!ok) return "[FILE] Open FAILED: " + pick.string();
         bus.set(hem::ui::ParamId::SessionBpm, static_cast<float>(p.bpm));
         restoreClipsIntoGlue(p, glue, pick.parent_path().string());
+        // Control settings (files from before PARM existed keep the current ones).
+        for (const auto& [id, v] : p.params) {
+            const auto pid = static_cast<hem::ui::ParamId>(id);
+            if (isSavedSetting(pid) && std::isfinite(v)) bus.set(pid, v);
+        }
         const std::string plugs = restorePluginSlots(glue, p);
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
@@ -417,6 +443,9 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
     // reports that the server could not be reached.
     hem::ai::AceStepLocalBridge aceBridge;
     aceBridge.setServer("127.0.0.1", 8001);
+    // Songs and stems land in this project's folder -- set before LAUNCH,
+    // or the first song of a session went to a default folder instead.
+    glue.aceJobs().setOutputDir(projectDir);
     if (std::string s = launchAceTask(glue, bus, aceBridge); !s.empty())
         return s;
     if (std::string s = runAceStudio(glue, bus, projectDir); !s.empty())

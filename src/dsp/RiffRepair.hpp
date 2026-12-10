@@ -54,6 +54,10 @@ public:
     // `quantizeStrength`. Returns the repaired buffer.
     std::vector<float> quantize(const float* in, std::size_t n, double bpm,
                                 const RiffRepairParams& p);
+    // Speed change that keeps every attack where it belongs: each note is
+    // time-stretched on its own from its attack (stretch = out/in length).
+    std::vector<float> stretchKeepAttacks(const float* in, std::size_t n, double stretch,
+                                          const RiffRepairParams& p);
 
     // Snap the riff's pitch toward the key/scale and apply the global tune
     // + fine offset via TD-PSOLA. Returns the corrected buffer and reports

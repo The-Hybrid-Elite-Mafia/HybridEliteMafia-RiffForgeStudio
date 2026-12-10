@@ -101,6 +101,13 @@ std::vector<float> TdPsola::shiftTrackedAmount(const float* input, std::size_t n
         const double scale = M.voiced ? std::pow(ratio, 1.0 - keep) : 1.0;
         const auto half = std::max<std::size_t>(2, static_cast<std::size_t>(std::lround(static_cast<double>(M.period) / scale)));
         const auto centre = static_cast<long>(std::lround(t));
+        // Step to the next output grain, and the overlap-add gain that keeps
+        // the level steady: Hann grains of length 2*half spaced `step` apart
+        // add up to half/step on average. (Dividing by the summed window
+        // sample by sample instead would undo the pitch change whenever the
+        // grains stop overlapping -- an octave down came out unshifted.)
+        const double step = M.voiced ? std::max(2.0, static_cast<double>(M.period) / ratio) : static_cast<double>(M.period);
+        const float  gain = static_cast<float>(std::min(1.0, step / static_cast<double>(half)));
         for (std::size_t i = 0; i < 2 * half; ++i) {
             const long d = centre - static_cast<long>(half) + static_cast<long>(i);
             if (d < 0 || d >= static_cast<long>(n)) continue;
@@ -111,13 +118,15 @@ std::vector<float> TdPsola::shiftTrackedAmount(const float* input, std::size_t n
             const float x = input[i0] + fr * (input[i0 + 1] - input[i0]);
             const float w = static_cast<float>(0.5 - 0.5 * std::cos(2.0 * std::numbers::pi * static_cast<double>(i) /
                                                                     static_cast<double>(2 * half)));
-            out[static_cast<std::size_t>(d)]  += x * w;
+            out[static_cast<std::size_t>(d)]  += x * w * gain;
             norm[static_cast<std::size_t>(d)] += w;
         }
-        t += M.voiced ? std::max(2.0, static_cast<double>(M.period) / ratio) : static_cast<double>(M.period);
+        t += step;
     }
+    // Only where no grain reached at all (before the first mark) does the
+    // input pass through.
     for (std::size_t i = 0; i < n; ++i)
-        out[i] = (norm[i] > 1.0e-3f) ? out[i] / norm[i] : input[i];
+        if (norm[i] <= 1.0e-3f) out[i] = input[i];
     return out;
 }
 

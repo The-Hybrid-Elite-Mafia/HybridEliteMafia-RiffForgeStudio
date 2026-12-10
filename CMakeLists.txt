@@ -280,6 +280,19 @@ if(HEM_BUILD_TESTS)
     target_include_directories(riffforge_harness PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
 
+    # Job harness: does every control do ITS job? Sweeps each control in the
+    # manifest through its real range and checks the result against a
+    # formula (pitch, timing, level, EQ curve, file contents...). Writes
+    # job-out/rifforge_job_audit.json + controls_job_matrix.csv. Exit 1 on
+    # any failed job, 2 if the control table itself is broken.
+    add_executable(job_harness tests/job_harness.cpp)
+    target_link_libraries(job_harness PRIVATE hem_core)
+    target_include_directories(job_harness PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_definitions(job_harness PRIVATE
+        "HEM_VST3_FIXTURE_DIR=\"${HEM_VST3_FIXTURE_DIR}\"")
+    add_dependencies(job_harness HemTestGain)
+
     # GPU compositor check (needs a display): draws every tab on the GPU and
     # on the CPU with the same controls and compares them pixel by pixel,
     # then times both paths. Exit 1 if the pictures disagree.

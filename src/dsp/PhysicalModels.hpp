@@ -67,9 +67,12 @@ private:
 };
 
 // -----------------------------------------------------------------------
-// Helmholtz bowed-string model (simplified). Delay line with a
-// non-linear reflection at the bridge; a bow friction function supplies
-// slip-stick energy at the contact point. Tuned for fiddle.
+// Bowed string (fiddle): a digital-waveguide string split at the bow into
+// a neck side and a bridge side. At the bow, a friction curve (stick-slip)
+// pumps energy in: the string sticks to the moving bow, then slips -- the
+// Helmholtz motion that makes a bowed string sing. The bridge reflection
+// is a gentle low-pass (string losses). Both sides are fractional delay
+// lines, so the pitch is exact and bends / glides / vibrato are smooth.
 // -----------------------------------------------------------------------
 class BowedString {
 public:
@@ -81,7 +84,9 @@ public:
     // call it during setup, never from the audio thread.
     void setSampleRate(double sr);
 
-    // Start bowing. Real-time safe: reuses storage sized by setSampleRate().
+    // Start bowing. bowForce 0..1 = bow pressure (more = grittier),
+    // bowVelocity 0..1 = bow speed (more = louder, brighter), velocity =
+    // note level. Real-time safe: reuses storage sized by setSampleRate().
     void bow(float pitchHz, float bowForce = 0.6f, float bowVelocity = 0.5f,
              float velocity = 1.0f) noexcept;
     // Lift the bow: the string stops being driven and its output fades
@@ -94,23 +99,28 @@ public:
     void  stop() noexcept { active_ = false; releasing_ = false; }
 
     // Move the bowed note to `pitchHz` while it sounds (pitch wheel,
-    // glide, vibrato). The string length changes in whole samples, so the
-    // pitch moves in small steps (about 1/8 semitone around 330 Hz).
-    // Real-time safe: the lines never grow past their reserved size.
+    // glide, vibrato). Fractional delays: smooth and in tune.
     void setPitch(float pitchHz) noexcept;
 
 private:
     void reserveLines();
+    // Read `line` `delay` samples (fractional) behind its write position.
+    float readLine(const std::vector<float>& line, std::size_t writeIdx, double delay) const noexcept;
 
     double             sampleRate_ = 48000.0;
     float              velocity_   = 1.0f;
-    std::vector<float> upper_{};
-    std::vector<float> lower_{};
-    std::size_t        nutIdx_     = 0;
-    std::size_t        bridgeIdx_  = 0;
-    float              bowForce_    = 0.6f;
-    float              bowVelocity_ = 0.5f;
-    Biquad             bridgeFilter_{};
+    std::vector<float> neck_{};          // bow -> nut -> bow
+    std::vector<float> bridge_{};        // bow -> bridge -> bow
+    std::size_t        writeIdx_   = 0;
+    double             neckDelay_  = 100.0;
+    double             bridgeDelay_ = 15.0;
+    float              slope_      = 3.0f;    // friction curve steepness (from bow force)
+    float              maxBowVel_  = 0.13f;   // bow speed at full stroke
+    float              bowEnv_     = 0.0f;    // bow speed ramp 0..1
+    float              bowRamp_    = 0.0f;    // per-sample ramp step
+    float              lossY_      = 0.0f;    // bridge low-pass state
+    float              lossPole_   = 0.6f;
+    float              dcX_ = 0.0f, dcY_ = 0.0f, dcR_ = 0.9987f;   // output DC blocker
     float              releaseGain_  = 1.0f;
     float              releaseCoeff_ = 0.0f;
     bool               releasing_    = false;
@@ -129,7 +139,8 @@ class HiHat {
 public:
     void setSampleRate(double sr) noexcept { sampleRate_ = (sr > 0.0) ? sr : 48000.0; }
     // velocity 0..1; decaySeconds ~0.04 closed, ~0.25 open.
-    void trigger(float velocity = 1.0f, float decaySeconds = 0.045f) noexcept;
+    // pitchRatio scales the metal partials (1 = stock tuning, 2 = an octave up).
+    void trigger(float velocity = 1.0f, float decaySeconds = 0.045f, float pitchRatio = 1.0f) noexcept;
     bool  active() const noexcept { return active_; }
     float process() noexcept;
     // Full reset, so STOP -> PLAY replays bit for bit.
@@ -144,6 +155,7 @@ private:
     float  phase_[6]   = {0, 0, 0, 0, 0, 0};
     float  amp_        = 0.0f;
     float  decay_      = 0.999f;
+    float  pitch_      = 1.0f;
     float  hpX_        = 0.0f;
     float  hpY_        = 0.0f;
     float  hpY2_       = 0.0f;
