@@ -19,6 +19,9 @@ namespace hem::project {
 //
 // A cancelled dialog returns std::nullopt (open/save) or an empty vector
 // (import).
+//
+// Environment variable HEM_HEADLESS=1 forces the fallback on Windows too,
+// so automated test runs never sit waiting on a dialog nobody can click.
 
 // Pick a .hemproj to open. `fallbackDir` is used headless.
 std::optional<std::string> openHemProject(const std::string& fallbackDir);

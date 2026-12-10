@@ -1,5 +1,7 @@
 #include "project/FileDialogs.hpp"
 
+#include <cstdlib>
+
 #include <algorithm>
 #include <filesystem>
 #include <system_error>
@@ -95,10 +97,20 @@ std::optional<std::string> shellItemPath(IShellItem* item) {
 
 } // namespace
 
+#if HEM_FILE_DIALOGS_WIN32
+// HEM_HEADLESS=1 means nobody is at the keyboard (GitHub's test machines,
+// automated runs): never open a window that waits for a click, use the
+// fallback choice instead. Unset or anything else: real dialogs on Windows.
+bool dialogsAllowed() {
+    const char* v = std::getenv("HEM_HEADLESS");
+    return !(v && v[0] == '1');
+}
+#endif
+
 std::optional<std::string> openHemProject(const std::string& fallbackDir) {
 #if HEM_FILE_DIALOGS_WIN32
     ComScope com;
-    if (com.ok) {
+    if (dialogsAllowed() && com.ok) {
         IFileOpenDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&dlg))) && dlg) {
@@ -128,7 +140,7 @@ std::optional<std::string> saveHemProject(const std::string& fallbackDir,
                                           const std::string& suggestedName) {
 #if HEM_FILE_DIALOGS_WIN32
     ComScope com;
-    if (com.ok) {
+    if (dialogsAllowed() && com.ok) {
         IFileSaveDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&dlg))) && dlg) {
@@ -158,7 +170,7 @@ std::optional<std::string> saveHemProject(const std::string& fallbackDir,
 std::vector<std::string> importMedia(const std::string& fallbackDir) {
 #if HEM_FILE_DIALOGS_WIN32
     ComScope com;
-    if (com.ok) {
+    if (dialogsAllowed() && com.ok) {
         IFileOpenDialog* dlg = nullptr;
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&dlg))) && dlg) {
