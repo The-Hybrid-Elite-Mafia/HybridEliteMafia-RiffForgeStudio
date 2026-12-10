@@ -411,25 +411,17 @@ void buildAceTab(std::vector<ControlDecl>& out) {
                    {sx + 210, 130, 190, 44}, SpriteKind::ButtonStop, Accent::White,
                    ParamId::Ace_StemBankSelect, kSlotNone, 1.0f});
 
-    // Bank 1: stems 1..7
+    // Seven rows: bank 1 shows stems 1-7, bank 2 stems 8-13 in the same
+    // rows (row 7 is empty in bank 2). Each row control names stem 1-7's
+    // parameter with slot = its row; resolveParam() adds the bank.
     for (int i = 0; i < 7; ++i) {
         const int rowY = 190 + i * 60;
         const ParamId faderPid  = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Fader)  + i * 2);
         const ParamId importPid = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Import) + i * 2);
         out.push_back({t, keepName("Ace.Stem" + std::to_string(i + 1) + ".Fader"),
-                       {sx,       rowY,     240, 24}, SpriteKind::SliderTrackH, Accent::Cyan,  faderPid});
+                       {sx,       rowY,     240, 24}, SpriteKind::SliderTrackH, Accent::Cyan,  faderPid, i});
         out.push_back({t, keepName("Ace.Stem" + std::to_string(i + 1) + ".Import"),
-                       {sx + 260, rowY - 4, 140, 36}, SpriteKind::ButtonStop,   Accent::Amber, importPid});
-    }
-    // Bank 2: stems 8..13 (6 rows), stacked below bank 1 so coordinates don't overlap.
-    for (int i = 7; i < 13; ++i) {
-        const int rowY = 190 + i * 60;
-        const ParamId faderPid  = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Fader)  + i * 2);
-        const ParamId importPid = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Import) + i * 2);
-        out.push_back({t, keepName("Ace.Stem" + std::to_string(i + 1) + ".Fader"),
-                       {sx,       rowY,     240, 24}, SpriteKind::SliderTrackH, Accent::Green, faderPid});
-        out.push_back({t, keepName("Ace.Stem" + std::to_string(i + 1) + ".Import"),
-                       {sx + 260, rowY - 4, 140, 36}, SpriteKind::ButtonStop,   Accent::Amber, importPid});
+                       {sx + 260, rowY - 4, 140, 36}, SpriteKind::ButtonStop,   Accent::Amber, importPid, i});
     }
     // Final Import-All button.
     out.push_back({t, "Ace.ImportAll13Stems",
@@ -457,6 +449,15 @@ int blackKeyNote(int spot) noexcept {
 }
 
 ParamId resolveParam(const ControlDecl& c, const ParamBus& bus) noexcept {
+    // ACE-Step stem rows: row `slot` of the selected stem bank.
+    if (c.slot >= 0 && static_cast<int>(c.param) >= static_cast<int>(ParamId::Ace_Stem1_Fader) &&
+        static_cast<int>(c.param) <= static_cast<int>(ParamId::Ace_Stem13_Import)) {
+        const int bank = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Ace_StemBankSelect))), 0, 1);
+        const int stem = bank * 7 + c.slot;
+        if (stem >= 13) return ParamId::None;
+        const int isImport = (static_cast<int>(c.param) - static_cast<int>(ParamId::Ace_Stem1_Fader)) % 2;
+        return static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Fader) + stem * 2 + isImport);
+    }
     if (c.slot == kSlotNone || !isMixerParam(c.param)) return c.param;
     const MixerField field = mixerFieldOf(c.param);
     int strip = 0;

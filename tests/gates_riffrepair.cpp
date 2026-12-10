@@ -5,6 +5,7 @@
 // onset positions -- never an existence check.
 
 #include "TestKit.hpp"
+#include "FakeAceServer.hpp"
 
 #include "ai/AceStepLocalBridge.hpp"
 #include "daw/Timeline.hpp"
@@ -68,23 +69,6 @@ std::string beatSignature(const hem::midi::BeatPattern& p) {
 }
 
 // Captures whether the last multipart body the mock saw carried WAV bytes.
-bool g_sawRiffInBody = false;
-
-std::vector<std::uint8_t> captureResponder(const std::string&, const std::string& path,
-                                           const std::vector<std::uint8_t>& body,
-                                           const std::string&, int& status) {
-    status = 200;
-    if (path == "/release_task") {
-        // A RIFF/WAVE source attached by "Send Riff" shows up in the body.
-        const std::string needle = "RIFF";
-        const std::string hay(body.begin(), body.end());
-        if (hay.find(needle) != std::string::npos) g_sawRiffInBody = true;
-        const std::string json = R"({"task_id":"hem-send-1","state":"QUEUED"})";
-        return {json.begin(), json.end()};
-    }
-    return {};
-}
-
 bool inDMinor(int midi) {
     // D natural minor pitch classes relative to C: D,E,F,G,A,Bb,C = 2,4,5,7,9,10,0
     static const int pcs[7] = {0, 2, 4, 5, 7, 9, 10};
@@ -342,16 +326,18 @@ void runRiffRepairGates() {
         pl.lengthSamples = static_cast<std::int64_t>(src->channels[0].size());
         glue->timeline().addClipToTrack(trk, src, pl, "riff");
 
-        g_sawRiffInBody = false;
+        hem::test::fakeace::install();
         hem::ai::AceStepLocalBridge bridge;
-        bridge.overrideTransportForTest(captureResponder);
         bus.fire(ParamId::AceStep_LaunchFromTrack);
         const std::string status = hem::project::launchAceTask(*glue, bus, bridge);
-        check(status.find("Send Riff") != std::string::npos &&
-              status.find("hem-send-1") != std::string::npos,
-              "launchAceTask: Send-Riff posts the task and reads the id", status);
-        check(g_sawRiffInBody,
-              "launchAceTask: Send-Riff attaches the track riff as WAV bytes");
+        glue->aceJobs().settle();
+        const std::string body = hem::test::fakeace::lastBody();
+        hem::test::fakeace::remove();
+        check(status.find("Sent to ACE-Step") != std::string::npos,
+              "launchAceTask: Send-Riff posts the task in the background", status);
+        check(body.find("name=\"src_audio\"") != std::string::npos && body.find("RIFF") != std::string::npos &&
+              hem::test::fakeace::fieldOf(body, "task_type") == "cover",
+              "launchAceTask: Send-Riff attaches the track riff as WAV (a cover task)");
     }
 }
 

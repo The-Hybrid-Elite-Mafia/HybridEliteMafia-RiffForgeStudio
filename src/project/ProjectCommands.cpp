@@ -418,6 +418,8 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
     aceBridge.setServer("127.0.0.1", 8001);
     if (std::string s = launchAceTask(glue, bus, aceBridge); !s.empty())
         return s;
+    if (std::string s = runAceStudio(glue, bus, projectDir); !s.empty())
+        return s;
 
     return {};
 }
@@ -429,9 +431,13 @@ hem::ai::ReleaseTaskRequest buildAceReleaseRequest(hem::ui::EngineGlue& glue,
     req.tags               = glue.aceTags();
     req.bpm                = static_cast<double>(bus.get(hem::ui::ParamId::SessionBpm));
     req.durationSeconds    = static_cast<int>(std::lround(bus.get(hem::ui::ParamId::Ace_Duration)));
-    req.audioCoverStrength = bus.get(hem::ui::ParamId::Ace_AudioCoverStrength);
     req.inferenceSteps     = static_cast<int>(std::lround(bus.get(hem::ui::ParamId::Ace_InferenceSteps)));
     req.guidanceScale      = bus.get(hem::ui::ParamId::Ace_GuidanceScale);
+    // With a riff attached the song is a "cover" of it: Audio Cover
+    // Strength x Audio Influence is how closely it follows the riff.
+    req.audioCoverStrength = std::clamp(bus.get(hem::ui::ParamId::Ace_AudioCoverStrength), 0.0f, 1.0f) *
+                             std::clamp(bus.get(hem::ui::ParamId::Ace_AudioInfluence), 0.0f, 1.0f);
+    req.taskType           = srcWav.empty() ? "text2music" : "cover";
     // HEM-structured lyric skeleton (bracketed sections ACE-Step expects).
     req.lyrics.clear();
     req.lyrics.addSection("Intro - Solo Banjo Riff", "");
@@ -443,34 +449,130 @@ hem::ai::ReleaseTaskRequest buildAceReleaseRequest(hem::ui::EngineGlue& glue,
     return req;
 }
 
+namespace {
+// Track 1's riff as 16-bit WAV bytes (what LAUNCH sends when Audio
+// Influence is up, and what SEND RIFF always sends).
+std::vector<std::uint8_t> trackOneWav(hem::ui::EngineGlue& glue) {
+    const std::vector<float> mono = firstClipMono(glue, 0);
+    if (mono.empty()) return {};
+    WavBuffer wb;
+    wb.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
+    wb.numChannels = 1;
+    wb.channels    = {mono};
+    return buildWavBytes(wb, WavFormat::Pcm16);
+}
+bool riffWanted(hem::ui::ParamBus& bus) {
+    return bus.get(hem::ui::ParamId::Ace_AudioInfluence) > 0.0f;
+}
+} // namespace
+
+std::string aceRequestSummary(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus) {
+    const bool riff = riffWanted(bus) && !firstClipMono(glue, 0).empty();
+    const auto req = buildAceReleaseRequest(glue, bus, riff ? std::vector<std::uint8_t>{1} : std::vector<std::uint8_t>{});
+    hem::ai::TagSet t = req.tags;
+    t.applyHemVocalRules();
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "task=%s bpm=%d duration=%ds steps=%d guidance=%.2f cover=%.3f | ",
+                  req.taskType.c_str(), static_cast<int>(req.bpm + 0.5), req.durationSeconds,
+                  req.inferenceSteps, static_cast<double>(req.guidanceScale),
+                  static_cast<double>(req.audioCoverStrength));
+    return buf + t.toTagsField();
+}
+
 std::string launchAceTask(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                           hem::ai::AceStepLocalBridge& bridge) {
     const bool launch    = bus.consume(hem::ui::ParamId::Ace_LaunchArrangementTask);
     const bool fromTrack = bus.consume(hem::ui::ParamId::AceStep_LaunchFromTrack);
     if (!launch && !fromTrack) return {};
 
-    // The Tab-1 "Send Riff" trigger attaches track 1's riff as the source
-    // audio (reference for the arrangement); the Tab-5 Launch button sends
-    // the tag/lyric request on its own.
+    // SEND RIFF always attaches track 1's riff; LAUNCH does when Audio
+    // Influence is above zero.
     std::vector<std::uint8_t> srcWav;
-    if (fromTrack) {
-        const std::vector<float> mono = firstClipMono(glue, 0);
-        if (!mono.empty()) {
-            WavBuffer wb;
-            wb.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
-            wb.numChannels = 1;
-            wb.channels    = {mono};
-            srcWav = buildWavBytes(wb, WavFormat::Pcm16);
+    if (fromTrack || riffWanted(bus)) srcWav = trackOneWav(glue);
+    if (fromTrack && srcWav.empty())
+        return "[ACE] Send Riff: no audio on track 1 to send.";
+    hem::ai::ReleaseTaskRequest req = buildAceReleaseRequest(glue, bus, std::move(srcWav));
+    if (fromTrack && req.audioCoverStrength <= 0.0f)
+        req.audioCoverStrength = std::clamp(bus.get(hem::ui::ParamId::Ace_AudioCoverStrength), 0.0f, 1.0f);
+
+    auto& jobs = glue.aceJobs();
+    jobs.setServer(bridge.host(), bridge.port());
+    std::string status;
+    jobs.launch(std::move(req), status);
+    return status;
+}
+
+std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
+                         const std::string& projectDir) {
+    using hem::ai::AceJobs;
+    auto& jobs = glue.aceJobs();
+    jobs.setOutputDir(projectDir);
+    std::string status = jobs.poll();
+    auto& tl = glue.timeline();
+
+    auto importStem = [&](int row) -> std::string {
+        auto& st = jobs.stem(row);
+        const int idx = tl.addTrack(AceJobs::stemName(row));
+        if (idx < 0) return "[ACE] No room for another track.";
+        if (!tl.importWav(idx, st.file, 0)) return "[ACE] Could not read " + st.file;
+        st.importedTrack = idx;
+        // The row's fader becomes that track's fader.
+        if (idx < hem::ui::kMixerChannels)
+            bus.set(hem::ui::mixerParam(idx, hem::ui::MixerField::Fader),
+                    bus.get(static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Ace_Stem1_Fader) + row * 2)));
+        return std::string("[ACE] Imported ") + AceJobs::stemName(row) + " to track " + std::to_string(idx + 1) + " at Bar 1.";
+    };
+
+    // Stems that were pulled for an IMPORT press land as soon as they arrive.
+    for (int row = 0; row < AceJobs::kStems; ++row) {
+        auto& st = jobs.stem(row);
+        if (st.state == AceJobs::State::Ready && st.importWhenReady) {
+            st.importWhenReady = false;
+            status = importStem(row);
         }
     }
-    const hem::ai::ReleaseTaskRequest req =
-        buildAceReleaseRequest(glue, bus, std::move(srcWav));
-    const hem::ai::ReleaseTaskResponse resp = bridge.postReleaseTask(req);
-    const char* which = fromTrack ? "[ACE] Send Riff" : "[ACE] Arrangement task";
-    if (resp.ok)
-        return std::string(which) + " queued (id " + resp.taskId + ")";
-    return std::string(which) + ": could not reach the local ACE-Step 1.5 server at " +
-           bridge.host() + ":" + std::to_string(bridge.port());
+
+    // A row's IMPORT button.
+    for (int row = 0; row < AceJobs::kStems; ++row) {
+        const auto p = static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Ace_Stem1_Import) + row * 2);
+        if (!bus.consume(p)) continue;
+        auto& st = jobs.stem(row);
+        if (st.state == AceJobs::State::Ready) status = importStem(row);
+        else if (row == AceJobs::kMixRow)
+            status = st.state == AceJobs::State::Working ? "[ACE] The song is still being made..."
+                                                         : "[ACE] No song yet: press LAUNCH first.";
+        else if (st.state == AceJobs::State::Working) status = "[ACE] Still pulling that stem...";
+        else jobs.requestStem(row, status);
+    }
+
+    // IMPORT ALL: the song now, every stem as it is pulled.
+    if (bus.consume(hem::ui::ParamId::Ace_ImportAllStems)) {
+        if (jobs.stem(AceJobs::kMixRow).state != AceJobs::State::Ready) {
+            status = "[ACE] No song yet: press LAUNCH first.";
+        } else {
+            // Anything already on the timeline stays as it is.
+            int imported = 0, queued = 0;
+            std::string s2;
+            if (jobs.stem(AceJobs::kMixRow).importedTrack < 0) { importStem(AceJobs::kMixRow); ++imported; }
+            for (int row = 0; row < AceJobs::kMixRow; ++row) {
+                auto& st = jobs.stem(row);
+                if (st.importedTrack >= 0 || st.state == AceJobs::State::Working) continue;
+                if (st.state == AceJobs::State::Ready) { importStem(row); ++imported; }
+                else if (jobs.requestStem(row, s2)) ++queued;
+            }
+            status = "[ACE] Import all: " + std::to_string(imported) + " imported now.";
+            if (queued > 0) status += " Pulling " + std::to_string(queued) + " stems, one at a time; each lands when ready.";
+        }
+    }
+
+    // Stem faders follow onto the imported tracks' channel faders.
+    for (int row = 0; row < AceJobs::kStems; ++row) {
+        const int t = jobs.stem(row).importedTrack;
+        if (t < 0 || t >= hem::ui::kMixerChannels) continue;
+        const float v = bus.get(static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Ace_Stem1_Fader) + row * 2));
+        bus.set(hem::ui::mixerParam(t, hem::ui::MixerField::Fader), v);
+    }
+    return status;
 }
 
 } // namespace hem::project

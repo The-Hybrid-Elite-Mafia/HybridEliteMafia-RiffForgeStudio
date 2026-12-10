@@ -89,6 +89,7 @@ add_library(hem_core STATIC
     src/instruments/OneNoteForger.cpp
 
     src/ai/AceStepTags.cpp
+    src/ai/AceJobs.cpp
     src/ai/AceStepLocalBridge.cpp
 
     src/project/WavIo.cpp

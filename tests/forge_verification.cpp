@@ -55,6 +55,7 @@
 #include "tools/MiniPngRead.hpp"
 
 #include "TestKit.hpp"
+#include "FakeAceServer.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -533,12 +534,13 @@ void gate_AceStep_MockedTransport() {
                         const std::string& /*ct*/, int& status) -> std::vector<std::uint8_t> {
         ++callCount;
         status = 200;
+        // Response shapes as documented by ACE-Step 1.5 (docs/en/API.md).
         if (path == "/release_task") {
-            const std::string json = R"({"task_id":"abc123","state":"QUEUED"})";
+            const std::string json = R"({"data":{"task_id":"abc123","status":"queued","queue_position":1},"code":200,"error":null})";
             return {json.begin(), json.end()};
         }
         if (path == "/query_result") {
-            const std::string json = R"({"task_id":"abc123","state":"SUCCESS","progress":1.0,"audio_path":"/stems/mix.wav"})";
+            const std::string json = R"({"data":[{"task_id":"abc123","status":1,"result":"[{\"file\": \"/v1/audio?path=%2Fstems%2Fmix.wav\", \"wave\": \"\", \"status\": 1}]"}],"code":200,"error":null})";
             return {json.begin(), json.end()};
         }
         return {};
@@ -557,8 +559,9 @@ void gate_AceStep_MockedTransport() {
     auto post = bridge.postReleaseTask(req);
     check(post.ok && post.taskId == "abc123", "ACE-Step release_task returns task_id");
     auto poll = bridge.pollQueryResult(post.taskId);
-    check(poll.ok && poll.completed && poll.stemAudioServerPath == "/stems/mix.wav",
-          "ACE-Step query_result flags completion + audio_path");
+    check(poll.ok && poll.completed && poll.stemAudioServerPath == "/v1/audio?path=%2Fstems%2Fmix.wav",
+          "ACE-Step query_result: status 1 = done, and the result's file URL is read",
+          poll.stemAudioServerPath);
     check(callCount == 2, "ACE-Step mocked transport routed both HTTP calls");
 }
 
@@ -616,32 +619,32 @@ void gate_Ace_LaunchButton() {
     glue.sync(bus);   // load tags into the engine
 
     const hem::ai::ReleaseTaskRequest req = hem::project::buildAceReleaseRequest(glue, bus);
+    // Cover strength sent = Audio Cover Strength x Audio Influence (0.5 x 0.5).
     const bool fields = req.durationSeconds == 180 &&
                         std::fabs(req.bpm - 120.0) < 0.01 &&
-                        std::fabs(req.audioCoverStrength - 0.5f) < 0.01f &&
+                        std::fabs(req.audioCoverStrength - 0.25f) < 0.01f &&
                         req.lyrics.sections.size() == 5 &&
                         req.tags.toTagsField().find("country trap crossover") != std::string::npos;
     check(fields,
           "ACE Launch: the request carries duration=180, bpm, cover strength, HEM tags and the 5 lyric sections",
           "dur=" + std::to_string(req.durationSeconds) + " bpm=" + std::to_string(req.bpm) +
+          " cover=" + std::to_string(req.audioCoverStrength) +
           " sections=" + std::to_string(req.lyrics.sections.size()));
 
-    auto responder = [](const std::string&, const std::string& path,
-                        const std::vector<std::uint8_t>&, const std::string&,
-                        int& status) -> std::vector<std::uint8_t> {
-        status = 200;
-        if (path == "/release_task") {
-            const std::string json = R"({"task_id":"hem-777","state":"QUEUED"})";
-            return {json.begin(), json.end()};
-        }
-        return {};
-    };
+    // The button sends it in the background and the song comes back.
+    hem::test::fakeace::install();
     hem::ai::AceStepLocalBridge bridge;
-    bridge.overrideTransportForTest(responder);
     bus.fire(hem::ui::ParamId::Ace_LaunchArrangementTask);
     const std::string status = hem::project::launchAceTask(glue, bus, bridge);
-    check(status.find("queued") != std::string::npos && status.find("hem-777") != std::string::npos,
-          "ACE Launch: the button posts the task and reports the server's task id",
+    glue.aceJobs().settle();
+    const bool ready = glue.aceJobs().stem(hem::ai::AceJobs::kMixRow).state == hem::ai::AceJobs::State::Ready;
+    const std::string body = hem::test::fakeace::lastBody();
+    hem::test::fakeace::remove();
+    check(status.find("Sent to ACE-Step") != std::string::npos && ready &&
+          hem::test::fakeace::fieldOf(body, "prompt").find("country trap crossover") != std::string::npos &&
+          hem::test::fakeace::fieldOf(body, "audio_duration") == "180" &&
+          hem::test::fakeace::fieldOf(body, "task_type") == "text2music",
+          "ACE Launch: the button sends prompt/audio_duration/task_type the way ACE-Step 1.5 reads them, and the song comes back",
           status);
 }
 

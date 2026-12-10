@@ -505,6 +505,16 @@ int App::run() {
             }
         }
 
+        // ACE-Step progress while a song or stem is being made.
+        if (impl_->glue->aceJobs().busy()) {
+            ImGui::SetNextWindowPos(ImVec2(static_cast<float>(winW) - 330.0f, static_cast<float>(winH) - 44.0f));
+            ImGui::SetNextWindowBgAlpha(0.7f);
+            ImGui::Begin("ACE progress", nullptr,
+                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
+            ImGui::ProgressBar(impl_->glue->aceJobs().progress(), ImVec2(300.0f, 0.0f), "ACE-Step working...");
+            ImGui::End();
+        }
+
         // Status strip.
         if (!impl_->statusLine.empty()) {
             ImGui::SetNextWindowPos(

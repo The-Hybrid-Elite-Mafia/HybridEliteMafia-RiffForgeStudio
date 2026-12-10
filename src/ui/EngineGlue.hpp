@@ -15,6 +15,7 @@
 #include "dsp/PhysicalModels.hpp"
 #include "dsp/KeyboardSynth.hpp"
 #include "ai/AceStepTags.hpp"
+#include "ai/AceJobs.hpp"
 #include "vst/InsertChain.hpp"
 
 #include <array>
@@ -89,6 +90,8 @@ public:
     void applyPendingNotes() noexcept;
     hem::dsp::ForgeParams forgeParams() const noexcept;
     hem::ai::TagSet&             aceTags()         noexcept { return aceTags_; }
+    // ACE-Step Studio background jobs (song + stems). UI thread.
+    hem::ai::AceJobs&            aceJobs()         noexcept { return aceJobs_; }
     // Master-bus VST3 insert rack (6 slots): HEM Twin Bus, HEM Step EQ
     // 5500, third-party effects. Edited on the UI thread; the audio thread
     // runs it through masterInserts().process(). Live monitoring only --
@@ -218,6 +221,7 @@ private:
     hem::dsp::HiHat              hiHat_;
     hem::dsp::KarplusStrong      slidePerc_;
     hem::ai::TagSet              aceTags_;
+    hem::ai::AceJobs             aceJobs_;
     // Tags set by a preset that have no on-screen chip (e.g. the
     // Instrumental-Only preset's "instrumental"/"no vocals"). The per-tick
     // tag rebuild unions these with the chip-driven tags so a preset is not

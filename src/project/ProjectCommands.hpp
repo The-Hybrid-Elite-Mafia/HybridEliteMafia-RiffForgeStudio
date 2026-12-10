@@ -58,6 +58,15 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
 std::string commitLiveTake(hem::ui::EngineGlue& glue, const hem::ui::ParamBus& bus,
                            hem::audio::CaptureBuffer& capture);
 
+// The fields the LAUNCH button would send to ACE-Step right now, as text
+// (what the knobs, tags and riff settings add up to). For checks and logs.
+std::string aceRequestSummary(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus);
+
+// ACE-Step Studio, once per UI frame: finished jobs, stem IMPORT buttons,
+// IMPORT ALL, and the stem faders (which drive the imported tracks' faders).
+std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
+                         const std::string& projectDir);
+
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                                  hem::ui::ParamBus&   bus,
                                  const std::string&   projectDir);

@@ -1,6 +1,8 @@
 #include "ai/AceStepLocalBridge.hpp"
 #include "core/Platform.hpp"
 
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -32,6 +34,22 @@
 #endif
 
 namespace hem::ai {
+
+namespace {
+std::atomic<AceStepLocalBridge::Responder> g_testResponder{nullptr};
+
+std::string urlEncode(const std::string& v) {
+    static const char* hex = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : v) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out.push_back(static_cast<char>(c));
+        else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
+    }
+    return out;
+}
+} // namespace
+
+void AceStepLocalBridge::setGlobalTestResponder(Responder r) noexcept { g_testResponder.store(r); }
 
 std::string makeMultipartBoundary() {
     const auto ns = std::chrono::steady_clock::now().time_since_epoch().count();
@@ -121,6 +139,7 @@ AceStepLocalBridge::perform(const std::string& method, const std::string& path,
                             const std::string& contentType,
                             int& httpStatusOut) {
     if (testResponder_) return testResponder_(method, path, body, contentType, httpStatusOut);
+    if (auto g = g_testResponder.load()) return g(method, path, body, contentType, httpStatusOut);
     httpStatusOut = 0;
 
     HINTERNET sess = ::WinHttpOpen(L"HEM RiffForge/0.1",
@@ -184,6 +203,7 @@ AceStepLocalBridge::perform(const std::string& method, const std::string& path,
                             const std::string& contentType,
                             int& httpStatusOut) {
     if (testResponder_) return testResponder_(method, path, body, contentType, httpStatusOut);
+    if (auto g = g_testResponder.load()) return g(method, path, body, contentType, httpStatusOut);
     httpStatusOut = 0;
 
     // Minimal HTTP/1.1 POSIX client; only connects to 127.0.0.1 per spec.
@@ -247,30 +267,33 @@ ReleaseTaskResponse AceStepLocalBridge::postReleaseTask(const ReleaseTaskRequest
         return std::vector<std::uint8_t>(s.begin(), s.end());
     };
 
+    // ACE-Step 1.5 /release_task form fields (docs/en/API.md): the style
+    // tags go in "prompt"; length is "audio_duration".
     const std::string tagsField   = cleaned.toTagsField();
     const std::string lyricsField = req.lyrics.toLyricsField();
-    const std::string bpmField    = std::to_string(req.bpm);
+    const std::string bpmField    = std::to_string(static_cast<int>(req.bpm + 0.5));
     const std::string durField    = std::to_string(req.durationSeconds);
     const std::string acsField    = std::to_string(req.audioCoverStrength);
     const std::string isField     = std::to_string(req.inferenceSteps);
     const std::string gsField     = std::to_string(req.guidanceScale);
 
-    parts.push_back({"tags",                 "", "text/plain", strToBytes(tagsField)});
+    parts.push_back({"prompt",               "", "text/plain", strToBytes(tagsField)});
     parts.push_back({"lyrics",               "", "text/plain", strToBytes(lyricsField)});
     parts.push_back({"bpm",                  "", "text/plain", strToBytes(bpmField)});
-    parts.push_back({"duration_seconds",     "", "text/plain", strToBytes(durField)});
+    if (req.durationSeconds > 0)   // 0: as long as the source audio (extract)
+        parts.push_back({"audio_duration",   "", "text/plain", strToBytes(durField)});
     parts.push_back({"audio_cover_strength", "", "text/plain", strToBytes(acsField)});
     parts.push_back({"inference_steps",      "", "text/plain", strToBytes(isField)});
     parts.push_back({"guidance_scale",       "", "text/plain", strToBytes(gsField)});
+    parts.push_back({"task_type",            "", "text/plain", strToBytes(req.taskType)});
+    parts.push_back({"batch_size",           "", "text/plain", strToBytes(std::to_string(req.batchSize))});
+    parts.push_back({"audio_format",         "", "text/plain", strToBytes(req.audioFormat)});
+    if (!req.instruction.empty())
+        parts.push_back({"instruction",      "", "text/plain", strToBytes(req.instruction)});
 
-    // Optional source audio as src_audio AND reference_audio to satisfy both
-    // ACE-Step input slots at once.
-    if (!req.srcAudioWavBytes.empty()) {
-        parts.push_back({"src_audio",       req.srcAudioFilename, "audio/wav",
-                         req.srcAudioWavBytes});
-        parts.push_back({"reference_audio", req.srcAudioFilename, "audio/wav",
-                         req.srcAudioWavBytes});
-    }
+    // The riff (or the song to pull a stem out of) as the source audio.
+    if (!req.srcAudioWavBytes.empty())
+        parts.push_back({"src_audio", req.srcAudioFilename, "audio/wav", req.srcAudioWavBytes});
 
     const auto body = buildMultipartBody(parts, boundary);
     int status = 0;
@@ -288,7 +311,7 @@ ReleaseTaskResponse AceStepLocalBridge::postReleaseTask(const ReleaseTaskRequest
 
 QueryResultResponse AceStepLocalBridge::pollQueryResult(const std::string& taskId) {
     QueryResultResponse out{};
-    const std::string json = "{\"task_id\":\"" + taskId + "\"}";
+    const std::string json = "{\"task_id_list\":[\"" + taskId + "\"]}";
     int status = 0;
     const auto resp = perform("POST", "/query_result",
                               std::vector<std::uint8_t>(json.begin(), json.end()),
@@ -297,17 +320,24 @@ QueryResultResponse AceStepLocalBridge::pollQueryResult(const std::string& taskI
     out.rawBody.assign(resp.begin(), resp.end());
     if (status < 200 || status >= 300) return out;
 
+    // data: [{"task_id": "...", "status": 0|1|2, "result": "<JSON string>"}]
+    // 0 = queued/running, 1 = succeeded, 2 = failed.
+    const int st = static_cast<int>(extractJsonNumber(out.rawBody, "status", -1.0f));
     out.progress01 = extractJsonNumber(out.rawBody, "progress", 0.0f);
-    out.stemAudioServerPath = extractJsonString(out.rawBody, "audio_path");
-    const std::string state = extractJsonString(out.rawBody, "state");
-    out.completed = (state == "SUCCESS" || state == "COMPLETE" || !out.stemAudioServerPath.empty());
+    const std::string result = extractJsonString(out.rawBody, "result");   // unescaped
+    out.stemAudioServerPath = extractJsonString(result, "file");
+    out.completed = (st == 1) && !out.stemAudioServerPath.empty();
+    out.failed    = (st == 2);
     out.ok = true;
     return out;
 }
 
 std::vector<std::uint8_t> AceStepLocalBridge::downloadAudio(const std::string& serverPath) {
     int status = 0;
-    const std::string path = "/v1/audio?path=" + serverPath;
+    // The result's "file" is already the download URL; a bare server path
+    // is wrapped in /v1/audio?path=.
+    const std::string path = serverPath.rfind("/v1/audio", 0) == 0
+        ? serverPath : "/v1/audio?path=" + urlEncode(serverPath);
     const auto resp = perform("GET", path, {}, "", status);
     if (status >= 200 && status < 300) return resp;
     return {};

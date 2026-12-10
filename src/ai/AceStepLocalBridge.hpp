@@ -20,6 +20,12 @@ struct ReleaseTaskRequest {
     // Optional source audio (WAV bytes). Empty means text-only task.
     std::vector<std::uint8_t>      srcAudioWavBytes;
     std::string                    srcAudioFilename    = "source.wav";
+    // ACE-Step 1.5 task: "text2music", "cover" (remake the src audio),
+    // "extract" (pull one track out of the src audio; base/sft models only).
+    std::string                    taskType            = "text2music";
+    std::string                    instruction;        // empty: the server's own for the task
+    int                            batchSize           = 1;
+    std::string                    audioFormat         = "wav";
 };
 
 struct ReleaseTaskResponse {
@@ -32,8 +38,9 @@ struct ReleaseTaskResponse {
 struct QueryResultResponse {
     bool         ok = false;
     bool         completed = false;
+    bool         failed = false;        // the server says the task failed (status 2)
     float        progress01 = 0.0f;
-    std::string  stemAudioServerPath;   // path returned by server for /v1/audio?path=
+    std::string  stemAudioServerPath;   // the result's "file": "/v1/audio?path=..." (or a bare server path)
     std::string  rawBody;
     int          httpStatus = 0;
 };
@@ -83,6 +90,9 @@ public:
                                                    const std::string& contentType,
                                                    int& httpStatusOut);
     void overrideTransportForTest(Responder r) noexcept { testResponder_ = r; }
+    // Same, for every bridge created afterwards (tests and the harness use
+    // it as a stand-in ACE-Step server). nullptr = the real network again.
+    static void setGlobalTestResponder(Responder r) noexcept;
 
 private:
     std::vector<std::uint8_t> perform(const std::string& method,
