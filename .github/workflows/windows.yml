@@ -44,6 +44,8 @@ jobs:
           Copy-Item README.md dist\HybridEliteMafia-RiffForgeStudio\README.md -ErrorAction SilentlyContinue
           # The Steinberg VST3 SDK is MIT licensed: its notice ships with the build.
           Copy-Item build\_deps\hem_vst3sdk_src-src\LICENSE.txt dist\HybridEliteMafia-RiffForgeStudio\VST3_SDK_LICENSE.txt
+          # Show exactly what is in the build folder (proof of the runtime DLLs).
+          Get-ChildItem -Recurse -File dist\HybridEliteMafia-RiffForgeStudio | Where-Object { $_.Extension -in '.exe', '.dll', '.txt', '.md' } | ForEach-Object { "{0,10}  {1}" -f $_.Length, $_.Name }
       - name: Upload Windows build
         uses: actions/upload-artifact@v4
         with:

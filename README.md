@@ -6,35 +6,57 @@ Windows x64 DAW for **The Hybrid Elite Mafia**. C++23, CMake,
 VST3 SDK, local ACE-Step 1.5 bridge at `127.0.0.1:8001`. No cloud, no
 telemetry, no external accounts.
 
-## Download the Windows build
+## Getting the Windows build
 
-Go to the **[Releases](../../releases)** tab and grab the most recent
-`HybridEliteMafia_RiffForgeStudio-*-win-x64.zip`. Unzip it anywhere,
-double-click `HybridEliteMafia_RiffForgeStudio.exe`. No installer. No
-dependencies to add. The ZIP ships the EXE, its MSVC runtime DLLs,
-and the `faceplates/` chassis & sprite library it draws from.
+There are no public releases yet (frozen until the app is finished and
+checked on Steven's own PC). Every push to `main` builds the Windows x64
+app on GitHub Actions: the **windows** workflow run has an artifact
+called `HybridEliteMafia_RiffForgeStudio-win-x64` (the EXE, its MSVC
+runtime DLLs and the `faceplates/` art). Unzip it anywhere and
+double-click `HybridEliteMafia_RiffForgeStudio.exe`. The audio device is
+picked in the **Audio Device** window (top bar); a USB sound card runs
+through WASAPI.
 
-Builds fire automatically on every push to `main` (Linux pre-check +
-Windows x64 MSVC Release); the GitHub Actions tab shows status.
+## What works now (every on-screen control is wired and measured)
 
-## Alpha scope
+- **Top strip:** NEW / OPEN / SAVE (`.hemproj`) / IMPORT (WAV at any
+  sample rate is converted to 48 kHz; `.mid` goes to the piano roll) /
+  BOUNCE MASTER / EXPORT STEMS; PLAY STOP PAUSE REC LOOP METRONOME TAP.
+- **Arrange / Riff Lab:** the Riff Lab knobs re-render track 1's riff
+  live in the background -- quantize (slices notes onto the grid), swing,
+  speed, tune / fine tune and per-note pitch correction to the session
+  key, formant lock amount, transient sensitivity. All knobs back at
+  their start = the original recording, bit for bit. REC lands takes on
+  the record-armed track. Track Inspector slots: click an empty slot for
+  the VST3 plug-in list, click a full one for the plug-in's window,
+  right-click to empty it; plug-ins and their settings save with the
+  project.
+- **Console Mixer:** 32 channels in banks, faders, pan, EQ, sends, M/S,
+  phase, master limiter.
+- **Instrument Forge:** 49-key keyboard with octave, chord, scale lock,
+  pitch wheel (+-2 semitones), mod wheel (vibrato), glide; plucked banjo,
+  bowed fiddle and 808 models. **1-Note Forger:** a Layer button loads
+  track 1's note (or REC INPUT catches one note from the sound card); the
+  keyboard then plays it on every key with ADSR, formant shift, velocity
+  track, round robin, mono/poly, auto-trim and a crossfaded sustain loop;
+  FORGE & EXPORT writes an `.sfz` pack.
+- **Beat & Piano Roll:** 5 beat lanes (808, hats, banjo, slide slap,
+  fiddle), pads, mute/solo/volume/pitch per lane, roll/flam, pattern
+  length, step resolution, swing, accent, probability, humanize. The
+  piano-roll grid: DRAW / ERASE / CHORD with the mouse (scroll = octave);
+  it plays the Instrument Forge sound in time, with quantize, swing,
+  strum, humanize, velocity and arpeggiator.
+- **ACE-Step Studio:** talks only to the local ACE-Step 1.5 server at
+  `127.0.0.1:8001`, in the background with a progress bar. LAUNCH makes
+  a song (a "cover" of track 1's riff when Audio Influence is up); each
+  stem row's IMPORT pulls that part out of the song with ACE-Step's
+  extract task (needs an ACE-Step **base or sft** model -- the turbo model
+  cannot extract) and puts it on a track at Bar 1; IMPORT ALL; the stem
+  faders drive those tracks; the bank buttons swap rows 1-7 / 8-13.
 
-- All 5 tabs paint at 1920×1080 (Arrange, Mixer, Instrument Forge,
-  Beat & Piano Roll, ACE-Step Studio).
-- Transport (Play / Stop / Pause / Rec / Loop / Metronome / Tap).
-- Multi-track Timeline: audio clips with mute / solo / pan / gain /
-  fades, bounce master WAV, export per-track stems.
-- Live input capture from the default input device (Aveek F-5A on
-  WASAPI); REC-armed takes auto-commit as a clip when STOP is hit.
-- Beat Forge country-trap engine (808 sub, banjo, slide, fiddle,
-  trap hats — no snare, no piano).
-- Project save/load with sidecar clip WAVs (`.hemproj`).
-- Buttons on the top strip (NEW / OPEN / SAVE / IMPORT / BOUNCE /
-  EXPORT) all do real work and write files.
-- Knobs are click-toggle for Alpha (drag-to-rotate lands in Beta).
-- VST3 host engine is real (official Steinberg VST3 SDK, MIT licensed):
-  it scans, loads and runs VST3 effects and instruments. It is not yet
-  wired to the mixer strips or the plugin browser in the UI.
+Not proven yet: the real ACE-Step server (tests use a stand-in that
+answers like the documented API), third-party plug-ins beyond the test
+effect, and Steven's own sound card.
 
 ## What's in the box
 
@@ -69,7 +91,7 @@ tools/
                     sprites} from the locked design-system palette
 
 tests/
-  forge_verification.cpp   110 gates covering every engine, the
+  forge_verification.cpp   600+ gates covering every engine, the
                            manifest's no-overlap guarantee and the
                            full UI-runtime + audio pipeline
 
@@ -107,7 +129,7 @@ cmake --build build -j
 render harness that paints every tab into `build/snapshots/` for
 visual inspection.
 
-## Verification gates (110/110)
+## Verification gates
 
 Each engine ships with its own gate in `tests/forge_verification.cpp`:
 WSOLA stretch, YIN pitch, TD-PSOLA formant-preserving shift, Onset,
