@@ -136,6 +136,10 @@ void EngineGlue::pullParams(const ParamBus& bus) noexcept {
     physWoodDamp_.store(bus.get(ParamId::Phys_WoodDamping), std::memory_order_relaxed);
     physMode_.store(static_cast<int>(std::lround(bus.get(ParamId::Phys_Mode))),
                     std::memory_order_relaxed);
+    kbBend_.store(std::clamp(bus.get(ParamId::Keyboard_Pitch), -1.0f, 1.0f),
+                  std::memory_order_relaxed);
+    kbMod_.store(std::clamp(bus.get(ParamId::Keyboard_Modulation), 0.0f, 1.0f),
+                 std::memory_order_relaxed);
 }
 
 hem::dsp::ForgeParams EngineGlue::forgeParams() const noexcept {
@@ -152,6 +156,8 @@ hem::dsp::ForgeParams EngineGlue::forgeParams() const noexcept {
     p.glideTime     = physGlide_.load(std::memory_order_relaxed);
     p.woodDamping   = physWoodDamp_.load(std::memory_order_relaxed);
     p.mode          = std::clamp(physMode_.load(std::memory_order_relaxed), 0, 2);
+    p.pitchBend     = kbBend_.load(std::memory_order_relaxed);
+    p.modWheel      = kbMod_.load(std::memory_order_relaxed);
     return p;
 }
 
@@ -201,6 +207,8 @@ void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     physGlide_.store(other.physGlide_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physWoodDamp_.store(other.physWoodDamp_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physMode_.store(other.physMode_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    kbBend_.store(other.kbBend_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    kbMod_.store(other.kbMod_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     for (int l = 0; l < kBeatLanes; ++l) {
         const auto i = static_cast<std::size_t>(l);
         laneGain_[i].store(other.laneGain_[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -307,6 +315,25 @@ double EngineGlue::tapTempo(double nowSeconds) noexcept {
     return std::clamp(60.0 / mean, 30.0, 300.0);
 }
 
+hem::dsp::RiffRepairParams EngineGlue::riffParams(const ParamBus& bus) noexcept {
+    hem::dsp::RiffRepairParams p;
+    p.transientSensitivity  = bus.get(ParamId::RiffRepair_TransientSensitivity);
+    p.quantizeStrength      = bus.get(ParamId::RiffRepair_WsolaQuantize);
+    p.swing                 = bus.get(ParamId::RiffRepair_WsolaSwing);
+    p.speed                 = bus.get(ParamId::RiffRepair_WsolaSpeed);
+    p.tuneSemitones         = bus.get(ParamId::RiffRepair_TdPsolaTune);
+    p.keyScaleSnapAmount    = bus.get(ParamId::RiffRepair_KeyScaleSnap);
+    p.pitchCorrectionAmount = bus.get(ParamId::RiffRepair_PitchCorrectionAmount);
+    p.fineTuneCents         = bus.get(ParamId::RiffRepair_FineTune);
+    p.formantLock           = bus.get(ParamId::RiffRepair_TdPsolaFormantLock) >= 0.5f;
+    p.key                   = static_cast<int>(std::lround(bus.get(ParamId::SessionKey)));
+    return p;
+}
+
+void EngineGlue::settleRiffLab(const ParamBus& bus) {
+    riffLab_.settle(timeline_, riffParams(bus), static_cast<double>(bus.get(ParamId::SessionBpm)));
+}
+
 void EngineGlue::sync(ParamBus& bus) {
     transport_.setBpm(bus.get(ParamId::SessionBpm));
     if (bus.consume(ParamId::TransportPlay))
@@ -398,6 +425,11 @@ void EngineGlue::sync(ParamBus& bus) {
 
     syncBeat(bus);
     syncKeyboard(bus);
+
+    if (std::string s = riffLab_.update(timeline_, riffParams(bus),
+                                        static_cast<double>(bus.get(ParamId::SessionBpm)));
+        !s.empty())
+        status_ = std::move(s);
 }
 
 void EngineGlue::syncKeyboard(ParamBus& bus) {
@@ -409,8 +441,8 @@ void EngineGlue::syncKeyboard(ParamBus& bus) {
 
     const bool  chord     = bus.get(ParamId::Keyboard_ChordMode) >= 0.5f;
     const bool  scaleLock = bus.get(ParamId::Keyboard_ScaleLock) >= 0.5f;
-    const float modWheel  = std::clamp(bus.get(ParamId::Keyboard_Modulation), 0.0f, 1.0f);
-    const float velocity  = 0.55f + 0.45f * modWheel;   // mod wheel adds drive
+    // Key velocity is fixed; the mod wheel is live vibrato (forgeParams).
+    const float velocity  = 0.55f;
 
     auto emit = [&](int base, bool on) {
         const float v = on ? velocity : 0.0f;

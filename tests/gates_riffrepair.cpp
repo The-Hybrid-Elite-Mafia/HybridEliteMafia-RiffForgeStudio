@@ -140,11 +140,12 @@ void runRiffRepairGates() {
                              static_cast<double>(sig.size());
         const double rFast = static_cast<double>(outFast.size()) /
                              static_cast<double>(sig.size());
-        check(rSlow > 1.6 && rSlow < 2.4,
-              "RiffRepair quantize: speed 2.0 roughly doubles length",
+        // SPEED is playback speed: 2.0 plays twice as fast (half as long).
+        check(rSlow > 0.35 && rSlow < 0.65,
+              "RiffRepair quantize: speed 2.0 plays twice as fast (half the length)",
               "ratio " + std::to_string(rSlow));
-        check(rFast > 0.35 && rFast < 0.65,
-              "RiffRepair quantize: speed 0.5 roughly halves length",
+        check(rFast > 1.6 && rFast < 2.4,
+              "RiffRepair quantize: speed 0.5 plays half as fast (twice the length)",
               "ratio " + std::to_string(rFast));
     }
 

@@ -3,6 +3,8 @@
 #include "core/SnapshotCell.hpp"
 #include "ui/ParamBus.hpp"
 #include "daw/Timeline.hpp"
+#include "daw/RiffLab.hpp"
+#include "dsp/RiffRepair.hpp"
 #include "daw/Transport.hpp"
 #include "midi/PatternForge.hpp"
 #include "instruments/OneNoteForger.hpp"
@@ -87,6 +89,17 @@ public:
     }
     hem::Timeline&               timeline()        noexcept { return timeline_; }
     const hem::Timeline&         timeline()  const noexcept { return timeline_; }
+
+    // Riff Lab: the Surgical Riff Repair knobs re-render track 1's riff in
+    // the background (see daw/RiffLab.hpp). sync() drives it.
+    hem::RiffLab&                riffLab()         noexcept { return riffLab_; }
+    // The Riff Lab knob values as repair settings (session key included).
+    static hem::dsp::RiffRepairParams riffParams(const ParamBus& bus) noexcept;
+    // Wait for a running Riff Lab render and install it (tests / tools).
+    void settleRiffLab(const ParamBus& bus);
+
+    // A status line from the last sync() worth showing, or "" (clears it).
+    std::string takeStatus() { std::string s; s.swap(status_); return s; }
 
     // Beat pattern. Read it on the UI thread through beatPattern(); change
     // it only through editBeatPattern() or setBeatPattern(), which publish
@@ -192,6 +205,8 @@ private:
     std::atomic<int>             patternLength_{32};
     std::atomic<float>           stepScale_{1.0f};
     hem::Timeline                timeline_;
+    hem::RiffLab                 riffLab_;
+    std::string                  status_;
 
     struct StripAtomics {
         std::atomic<float> gain{1.0f};
@@ -225,6 +240,8 @@ private:
     std::atomic<float> physGlide_{0.0f};
     std::atomic<float> physWoodDamp_{0.5f};
     std::atomic<int>   physMode_{0};
+    std::atomic<float> kbBend_{0.0f};   // pitch wheel -1..+1
+    std::atomic<float> kbMod_{0.0f};    // mod wheel 0..1 (vibrato)
     hem::vst::InsertChain masterInserts_;
     std::array<hem::vst::InsertChain, kMixerChannels> channelInserts_{};
 

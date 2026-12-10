@@ -214,6 +214,7 @@ int App::run() {
         auto cmd = hem::project::dispatchFileCommands(
             *impl_->glue, impl_->bus, impl_->projectDir);
         if (!cmd.empty()) impl_->statusLine = std::move(cmd);
+        if (auto st = impl_->glue->takeStatus(); !st.empty()) impl_->statusLine = std::move(st);
 
         // Auto-commit live take on REC -> any-other-state transition.
         if (impl_->io) {

@@ -57,15 +57,24 @@ std::vector<std::int64_t> Onset::detect(const float* input, std::size_t numSampl
         smoothed[i] = sum / static_cast<float>(hi - lo + 1);
     }
 
+    // Absolute floor: a bump in the flux must also be a real share of the
+    // loudest attack in the clip, so the slow wobble of a ringing note's
+    // decay is not taken for a new note. Higher sensitivity = lower floor.
+    const float peakFlux = *std::max_element(flux_.begin(), flux_.end());
+    const float floorLevel = peakFlux * 0.06f * std::max(0.5f, sensitivity);
+
     std::vector<std::int64_t> onsets;
     const std::size_t refractoryFrames = std::max<std::size_t>(1,
         static_cast<std::size_t>(0.05 * sampleRate_ / static_cast<double>(hop_)));
     std::size_t lastOnset = 0;
-    for (std::size_t i = 1; i + 1 < flux_.size(); ++i) {
-        const float threshold = smoothed[i] * sensitivity + 1e-6f;
-        if (flux_[i] > threshold && flux_[i] >= flux_[i - 1] && flux_[i] >= flux_[i + 1]) {
+    for (std::size_t i = 0; i + 1 < flux_.size(); ++i) {
+        const float threshold = std::max(smoothed[i] * sensitivity, floorLevel) + 1e-6f;
+        const bool  peak = (i == 0 || flux_[i] >= flux_[i - 1]) && flux_[i] >= flux_[i + 1];
+        if (flux_[i] > threshold && peak) {
             if (onsets.empty() || i - lastOnset >= refractoryFrames) {
-                onsets.push_back(static_cast<std::int64_t>(i * hop_));
+                // The flux jumps as the attack crosses into the middle of
+                // the analysis window: report the window centre.
+                onsets.push_back(static_cast<std::int64_t>(i * hop_ + fftSize_ / 2));
                 lastOnset = i;
             }
         }

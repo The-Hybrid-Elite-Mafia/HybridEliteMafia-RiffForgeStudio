@@ -56,9 +56,10 @@ std::vector<float> RiffRepair::quantize(const float* in, std::size_t n, double b
     if (!in || n == 0) return {};
     const float speed = std::clamp(p.speed, 0.25f, 4.0f);
 
-    // 1. Global time-stretch.
+    // 1. Global time-stretch. Speed 2 = twice as fast = half the length,
+    // so the stretch factor (output/input length) is 1/speed.
     std::vector<float> work =
-        (std::fabs(speed - 1.0f) > 1.0e-4f) ? wsola_.process(in, n, speed)
+        (std::fabs(speed - 1.0f) > 1.0e-4f) ? wsola_.process(in, n, 1.0f / speed)
                                             : std::vector<float>(in, in + n);
     if (work.empty()) return work;
 
@@ -101,20 +102,39 @@ std::vector<float> RiffRepair::quantize(const float* in, std::size_t n, double b
     // Tail segment keeps its original length.
     dst.back() = dst[dst.size() - 2] + (src.back() - src[src.size() - 2]);
 
-    // 3. Stretch each segment to its target length and concatenate.
-    std::vector<float> out;
-    out.reserve(static_cast<std::size_t>(dst.back()));
+    // 3. Slice and move: each note (from just before its attack to just
+    // before the next one) is moved whole to its target start, so the
+    // attack lands where it should with no stretching artefacts. A note
+    // moved earlier is shortened; a note moved later leaves a short gap
+    // before it. Every slice gets a 4 ms fade-out at its end and a 1 ms
+    // fade-in, so the cuts never click.
+    const auto preRoll = static_cast<std::int64_t>(0.005 * sr_);   // keep the pick noise
+    const auto fadeOut = static_cast<std::int64_t>(0.004 * sr_);
+    const auto fadeIn  = static_cast<std::int64_t>(0.001 * sr_);
+    const std::int64_t total = dst.back();
+    std::vector<float> out(static_cast<std::size_t>(std::max<std::int64_t>(total, 1)), 0.0f);
+    const auto workLen = static_cast<std::int64_t>(work.size());
     for (std::size_t i = 0; i + 1 < src.size(); ++i) {
-        const std::size_t srcLen = static_cast<std::size_t>(src[i + 1] - src[i]);
-        const std::size_t tgtLen = static_cast<std::size_t>(dst[i + 1] - dst[i]);
-        if (srcLen == 0) continue;
-        if (tgtLen == srcLen) {
-            out.insert(out.end(), work.begin() + src[i], work.begin() + src[i + 1]);
-        } else {
-            const float factor = std::clamp(
-                static_cast<float>(tgtLen) / static_cast<float>(srcLen), 0.25f, 4.0f);
-            auto seg = wsola_.process(work.data() + src[i], srcLen, factor);
-            out.insert(out.end(), seg.begin(), seg.end());
+        const std::int64_t pre    = (i == 0) ? 0 : std::min(preRoll, src[i] - src[i - 1] - 1);
+        const std::int64_t sStart = src[i] - std::max<std::int64_t>(pre, 0);
+        const std::int64_t dStart = dst[i] - std::max<std::int64_t>(pre, 0);
+        const std::int64_t dEndNext = (i + 2 < src.size())
+            ? dst[i + 1] - std::min(preRoll, std::max<std::int64_t>(dst[i + 1] - dst[i] - 1, 0))
+            : total;
+        // Source available for this slice: up to just before the next attack.
+        const std::int64_t sEndAvail = (i + 2 < src.size())
+            ? src[i + 1] - std::min(preRoll, std::max<std::int64_t>(src[i + 1] - src[i] - 1, 0))
+            : workLen;
+        const std::int64_t len = std::min(dEndNext - dStart, sEndAvail - sStart);
+        if (len <= 0) continue;
+        for (std::int64_t k = 0; k < len; ++k) {
+            const std::int64_t d = dStart + k, sIdx = sStart + k;
+            if (d < 0 || d >= total || sIdx < 0 || sIdx >= workLen) continue;
+            float g = 1.0f;
+            if (i > 0 && k < fadeIn) g = static_cast<float>(k) / static_cast<float>(fadeIn);
+            if (i + 2 < src.size() && len - k <= fadeOut)
+                g *= static_cast<float>(len - k) / static_cast<float>(fadeOut);
+            out[static_cast<std::size_t>(d)] += work[static_cast<std::size_t>(sIdx)] * g;
         }
     }
     return out;
@@ -145,10 +165,13 @@ std::vector<float> RiffRepair::pitchCorrect(const float* in, std::size_t n,
 
     float shift = p.tuneSemitones + p.fineTuneCents / 100.0f;
     if (detectedHz > 0.0f) {
-        const int   midi   = static_cast<int>(std::lround(
-            69.0 + 12.0 * std::log2(static_cast<double>(detectedHz) / 440.0)));
+        // Correct to the exact pitch of the nearest in-key note: a riff 30
+        // cents flat of A is pulled the whole 30 cents, not just whole
+        // semitones.
+        const double exact = 69.0 + 12.0 * std::log2(static_cast<double>(detectedHz) / 440.0);
+        const int   midi    = static_cast<int>(std::lround(exact));
         const int   snapped = snapMidiToKey(midi, p.key);
-        const float toScale = static_cast<float>(snapped - midi);
+        const float toScale = static_cast<float>(static_cast<double>(snapped) - exact);
         shift += std::clamp(p.keyScaleSnapAmount, 0.0f, 1.0f) *
                  std::clamp(p.pitchCorrectionAmount, 0.0f, 1.0f) * toScale;
         targetHz = detectedHz * std::pow(2.0f, shift / 12.0f);

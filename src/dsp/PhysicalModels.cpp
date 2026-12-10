@@ -20,7 +20,7 @@ void KarplusStrong::reserveLines() {
     const auto maxLen = static_cast<std::size_t>(
         std::ceil(sampleRate_ / static_cast<double>(kMinPitchHz)
                   * static_cast<double>(kMaxTension))) + 4;
-    line_.reserve(maxLen);
+    line_.assign(maxLen, 0.0f);
     seed_.reserve(maxLen);
 }
 
@@ -31,10 +31,11 @@ void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, f
     fretBuzz_   = std::clamp(fretBuzz, 0.0f, 1.0f);
     pitchHz = std::max(pitchHz, kMinPitchHz);
     tension = std::clamp(tension, 0.01f, kMaxTension);
+    const std::size_t cap = line_.size();
     const double period = sampleRate_ / static_cast<double>(pitchHz) * static_cast<double>(tension);
     const std::size_t len = std::clamp<std::size_t>(
-        static_cast<std::size_t>(std::round(period)), 4, line_.capacity());
-    line_.assign(len, 0.0f);
+        static_cast<std::size_t>(std::round(period)), 4, cap - 2);
+    std::fill(line_.begin(), line_.end(), 0.0f);
 
     // Exciter: blend the seed from white noise (exciterType 0) toward a
     // single-sample impulse (exciterType 1). Noise gives a struck/breathy
@@ -50,23 +51,44 @@ void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, f
         const float impulse = (i == 0) ? 1.0f : 0.0f;
         seed_[i] = (1.0f - exciterType) * noise + exciterType * impulse;
     }
-    // Pick-position comb: the seed minus a delayed copy of itself.
+    // Pick-position comb: the seed minus a delayed copy of itself. The
+    // period sits in the `len` slots just before the write head (slot 0),
+    // oldest first, so sample k of the string comes out at step k.
     for (std::size_t i = 0; i < len; ++i) {
         const std::size_t j = (i + pickOffset) % len;
-        line_[i] = 0.5f * (seed_[i] - seed_[j]) * velocity;
+        line_[cap - len + i] = 0.5f * (seed_[i] - seed_[j]) * velocity;
     }
 
     damping_   = 0.5f + 0.49f * brightness;   // bright strings decay slower per cycle
     writeIdx_  = 0;
+    period_    = len;
+    delay_     = static_cast<double>(len);
     silentRun_ = 0;
     active_    = true;
 }
 
+void KarplusStrong::setPitchRatio(float ratio) noexcept {
+    if (period_ == 0) return;
+    const double r = std::clamp(static_cast<double>(ratio), 0.25, 4.0);
+    const double maxDelay = static_cast<double>(line_.size() - 2);
+    delay_ = std::clamp(static_cast<double>(period_) / r, 2.0, maxDelay);
+}
+
 float KarplusStrong::process() noexcept {
     if (!active_ || line_.empty()) return 0.0f;
-    const std::size_t a = writeIdx_;
-    const std::size_t b = (writeIdx_ + 1) % line_.size();
-    float out = line_[a];
+    const std::size_t cap = line_.size();
+    // Read the sample written `delay_` steps ago (and its successor) with
+    // linear interpolation. At an integer delay the fraction is exactly 0
+    // and this is the plain two-tap string loop.
+    const double whole = std::floor(delay_);
+    const auto   d     = static_cast<std::size_t>(whole);
+    const float  frac  = static_cast<float>(delay_ - whole);
+    const std::size_t a  = (writeIdx_ + cap - d) % cap;          // delay d
+    const std::size_t a1 = (a + cap - 1) % cap;                  // delay d+1
+    const std::size_t b  = (a + 1) % cap;                        // delay d-1
+    const float cur  = (frac == 0.0f) ? line_[a] : line_[a] + frac * (line_[a1] - line_[a]);
+    const float nxt  = (frac == 0.0f) ? line_[b] : line_[b] + frac * (line_[a] - line_[b]);
+    float out = cur;
     // Fret buzz: a non-linear reflection that adds odd harmonics as the
     // string slaps the fret. At fretBuzz_ == 0 the output is bit-identical
     // to the plain string.
@@ -74,9 +96,9 @@ float KarplusStrong::process() noexcept {
         const float driven = std::tanh(out * (1.0f + 6.0f * fretBuzz_));
         out = (1.0f - fretBuzz_) * out + fretBuzz_ * driven;
     }
-    const float next = damping_ * 0.5f * (line_[a] + line_[b]);
-    line_[a] = next;
-    writeIdx_ = b;
+    const float next = damping_ * 0.5f * (cur + nxt);
+    line_[writeIdx_] = next;
+    writeIdx_ = (writeIdx_ + 1) % cap;
     // Go idle once the string has rung out, so a silent voice costs nothing.
     if (std::fabs(next) < 1e-6f && std::fabs(out) < 1e-6f) {
         if (++silentRun_ > 2048) { active_ = false; silentRun_ = 0; }
@@ -120,6 +142,21 @@ void BowedString::bow(float pitchHz, float bowForce, float bowVelocity, float ve
     releaseGain_ = 1.0f;
     releasing_   = false;
     active_ = true;
+}
+
+void BowedString::setPitch(float pitchHz) noexcept {
+    if (!active_) return;
+    pitchHz = std::max(pitchHz, kMinPitchHz);
+    const double period = sampleRate_ / static_cast<double>(pitchHz);
+    const std::size_t total = std::clamp<std::size_t>(
+        static_cast<std::size_t>(std::round(period)), 8, upper_.capacity());
+    if (total == upper_.size()) return;
+    // Shorten or lengthen both travelling-wave lines at the bridge end;
+    // new slots start still. Within the reserved capacity: no allocation.
+    upper_.resize(total, 0.0f);
+    lower_.resize(total, 0.0f);
+    bridgeIdx_ = total - 1;
+    bridgeFilter_.set(BiquadMode::LowPass, pitchHz * 6.0f, 0.707f);
 }
 
 void BowedString::release() noexcept {

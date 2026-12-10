@@ -56,6 +56,8 @@ int KeyboardSynth::pickVoice() noexcept {
 
 void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     velocity = std::clamp(velocity, 0.0f, 1.0f);
+    bool legato = false;
+    for (const auto& o : voices_) legato = legato || (o.held && o.active());
     const int idx = pickVoice();
     Voice& v = voices_[static_cast<std::size_t>(idx)];
     v.ks.stop(); v.bow.stop(); v.sub.stop();
@@ -63,7 +65,12 @@ void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     v.mode     = p_.mode;
     v.held     = true;
     v.targetHz = midiToHz(midiNote);
-    v.curHz    = (glideCoeff_ < 1.0f) ? lastHz_ : v.targetHz;
+    // The 808 always slides from the last note; string and fiddle only
+    // when this key is pressed while another is still held.
+    const bool slide = glideCoeff_ < 1.0f && (p_.mode == 2 || legato);
+    v.curHz    = slide ? lastHz_ : v.targetHz;
+    v.startHz  = v.targetHz;
+    v.lastSetHz = 0.0f;
     lastHz_    = v.targetHz;
 
     const float tension = 0.25f + 1.75f * std::clamp(p_.stringTension, 0.0f, 1.0f);
@@ -100,22 +107,43 @@ void KeyboardSynth::allNotesOff() noexcept {
 }
 
 float KeyboardSynth::process() noexcept {
+    // Live pitch: wheel (+-2 semitones) plus mod-wheel vibrato.
+    float mult = 1.0f;
+    const float bend = std::clamp(p_.pitchBend, -1.0f, 1.0f) * 2.0f;
+    const float vibDepth = std::clamp(p_.modWheel, 0.0f, 1.0f) * 0.5f;
+    if (vibDepth > 0.0f) {
+        vibPhase_ += 5.5 / sr_;
+        if (vibPhase_ >= 1.0) vibPhase_ -= 1.0;
+    }
+    if (bend != 0.0f || vibDepth > 0.0f) {
+        const float vib = vibDepth * static_cast<float>(std::sin(2.0 * 3.14159265358979 * vibPhase_));
+        mult = std::exp2((bend + vib) / 12.0f);
+    }
+
     float sum = 0.0f;
     for (auto& v : voices_) {
+        if (!v.active()) continue;
+        if (glideCoeff_ < 1.0f && std::fabs(v.targetHz - v.curHz) > 1.0e-3f)
+            v.curHz += (v.targetHz - v.curHz) * glideCoeff_;
+        else
+            v.curHz = v.targetHz;
+        const float hz = v.curHz * mult;
         switch (v.mode) {
             case 1:
+                if (hz != v.lastSetHz) { v.bow.setPitch(hz); v.lastSetHz = hz; }
                 sum += v.bow.process();
                 break;
             case 2:
-                if (v.sub.active()) {
-                    if (glideCoeff_ < 1.0f && std::fabs(v.targetHz - v.curHz) > 1.0e-3f) {
-                        v.curHz += (v.targetHz - v.curHz) * glideCoeff_;
-                        v.sub.setPitch(v.curHz);
-                    }
-                    sum += v.sub.process();
-                }
+                if (hz != v.lastSetHz) { v.sub.setPitch(hz); v.lastSetHz = hz; }
+                sum += v.sub.process();
                 break;
             default:
+                if (hz != v.lastSetHz) {
+                    // Exactly 1 when nothing bends, so a plain note stays
+                    // bit-identical to the unbent string.
+                    v.ks.setPitchRatio(hz == v.startHz ? 1.0f : hz / v.startHz);
+                    v.lastSetHz = hz;
+                }
                 sum += v.ks.process();
                 break;
         }

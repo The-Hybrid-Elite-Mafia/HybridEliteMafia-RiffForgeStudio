@@ -583,6 +583,9 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
     if (!found) return 3;
     const ControlInfo& c = *found;
     const Kind k = kindOf(c.sprite);
+    // The beat pattern is 32 steps = 4 s at 120 BPM: a Beat-tab control is
+    // rendered for a whole bar, or steps 17-32 would fall past the end.
+    if (c.tab == hem::ui::Tab::BeatPianoRoll) seconds = std::max(seconds, 4.5);
 
     std::string status, valuesTested, changes, other, note;
     int distinct = 0;

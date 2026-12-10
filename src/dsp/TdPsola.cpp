@@ -49,7 +49,7 @@ std::vector<std::size_t> TdPsola::findPitchMarks(const float* input, std::size_t
 }
 
 std::vector<float> TdPsola::shift(const float* input, std::size_t numSamples,
-                                  float shiftSemitones, bool /*formantRetain*/) {
+                                  float shiftSemitones, bool formantRetain) {
     if (numSamples == 0) return {};
     float detectedHz = -1.0f;
     const auto marks = findPitchMarks(input, numSamples, detectedHz);
@@ -62,7 +62,19 @@ std::vector<float> TdPsola::shift(const float* input, std::size_t numSamples,
         std::round(sampleRate_ / static_cast<double>(detectedHz)));
     const std::size_t newPeriod = std::max<std::size_t>(
         2, static_cast<std::size_t>(std::round(static_cast<double>(srcPeriod) / ratio)));
-    const std::size_t grainHalf = srcPeriod; // one period on each side == formant retention
+    // Formant lock ON: each output grain is one source period either side,
+    // copied as is -- the spectral envelope (the "body" of the voice or
+    // instrument) stays put while the pitch moves. OFF: each grain is
+    // squeezed/stretched by the pitch ratio, so the formants move with the
+    // pitch (the brighter, "chipmunk" sound of a plain speed-up).
+    const double grainScale = formantRetain ? 1.0 : ratio;
+    const std::size_t grainHalf = std::max<std::size_t>(
+        2, static_cast<std::size_t>(std::round(static_cast<double>(srcPeriod) / grainScale)));
+
+    // How far either side of a source mark a grain reads.
+    const std::size_t readSpan = formantRetain
+        ? grainHalf
+        : static_cast<std::size_t>(std::ceil(static_cast<double>(grainHalf) * grainScale)) + 1;
 
     std::vector<float> output(numSamples, 0.0f);
     std::vector<float> norm(numSamples, 0.0f);
@@ -83,7 +95,7 @@ std::vector<float> TdPsola::shift(const float* input, std::size_t numSamples,
             ++markIdx;
         }
         const std::size_t srcCenter = marks[markIdx];
-        if (srcCenter < grainHalf || srcCenter + grainHalf >= numSamples) break;
+        if (srcCenter < readSpan || srcCenter + readSpan >= numSamples) break;
 
         for (std::size_t i = 0; i < grainLen; ++i) {
             // The grain center must land at writePos: so grain sample i goes
@@ -93,9 +105,19 @@ std::vector<float> TdPsola::shift(const float* input, std::size_t numSamples,
             if (i + writePos < grainHalf) continue;
             const std::size_t dstIdx = writePos - grainHalf + i;
             if (dstIdx >= output.size()) break;
-            const std::size_t srcIdx = srcCenter - grainHalf + i;
             const float w = grainWin.value(i);
-            output[dstIdx] += input[srcIdx] * w;
+            float x;
+            if (formantRetain) {
+                x = input[srcCenter - grainHalf + i];
+            } else {
+                // Read the source period at `ratio` speed around its centre.
+                const double rel = (static_cast<double>(i) - static_cast<double>(grainHalf)) * grainScale;
+                const double sp  = static_cast<double>(srcCenter) + rel;
+                const auto   i0  = static_cast<std::size_t>(std::floor(sp));
+                const float  fr  = static_cast<float>(sp - std::floor(sp));
+                x = input[i0] + fr * (input[i0 + 1] - input[i0]);
+            }
+            output[dstIdx] += x * w;
             norm[dstIdx]   += w;
         }
         writePos += newPeriod;

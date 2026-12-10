@@ -24,6 +24,8 @@ struct ForgeParams {
     float glideTime     = 0.0f;
     float woodDamping   = 0.5f;
     int   mode          = 0;   // 0 plucked string, 1 bowed fiddle, 2 808 sub
+    float pitchBend     = 0.0f;  // pitch wheel -1..+1 = -2..+2 semitones, live
+    float modWheel      = 0.0f;  // mod wheel 0..1: vibrato depth (0..+-50 cents, 5.5 Hz), live
 };
 
 // A lock-free single-producer/single-consumer queue of note events. The UI
@@ -68,8 +70,10 @@ private:
 
 // Polyphonic Instrument-Forge voice engine. One of three physical models
 // per note (chosen by ForgeParams::mode at note-on), a shared body
-// resonator, output saturation, and portamento for the continuous-pitch
-// 808 mode. Real-time safe: setSampleRate() reserves all storage; every
+// resonator, output saturation, live pitch wheel and mod-wheel vibrato on
+// every mode, and glide: the 808 always slides from the last note, the
+// string and fiddle slide when a new key is pressed while another is held
+// (legato), so a single note starts clean on pitch. Real-time safe: setSampleRate() reserves all storage; every
 // other method reuses it.
 class KeyboardSynth {
 public:
@@ -104,6 +108,8 @@ private:
         bool          held    = false;
         float         curHz   = 0.0f;
         float         targetHz = 0.0f;
+        float         startHz = 0.0f;   // the pitch the string was plucked at
+        float         lastSetHz = 0.0f; // last pitch sent to the model
         bool          active() const noexcept { return ks.active() || bow.active() || sub.active(); }
     };
 
@@ -117,6 +123,7 @@ private:
     float                          glideCoeff_ = 0.0f;   // per-sample slew
     float                          lastHz_     = 55.0f;
     bool                           bodyDirty_  = true;
+    double                         vibPhase_   = 0.0;   // vibrato LFO, 0..1
 };
 
 } // namespace hem::dsp

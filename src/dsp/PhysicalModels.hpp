@@ -42,13 +42,24 @@ public:
     float process() noexcept;
     void  stop() noexcept { active_ = false; writeIdx_ = 0; }
 
+    // Bend the ringing string: the loop is read `ratio` times faster
+    // (2 = an octave up, 0.5 = an octave down, clamped to what the line
+    // holds). Fractional, so slides and vibrato are smooth. At exactly 1
+    // the output is bit-identical to an unbent string. Real-time safe.
+    void  setPitchRatio(float ratio) noexcept;
+
 private:
     void reserveLines();
 
     double             sampleRate_   = 48000.0;
+    // The string loop: a ring of fixed capacity (sized by setSampleRate);
+    // the pluck's period lives in the last `period_` slots before the
+    // write head, and each sample reads back `delay_` slots.
     std::vector<float> line_{};
     std::vector<float> seed_{};      // pluck() noise scratch
     std::size_t        writeIdx_     = 0;
+    std::size_t        period_       = 0;
+    double             delay_        = 0.0;
     float              damping_      = 0.5f;
     float              fretBuzz_     = 0.0f;
     int                silentRun_    = 0;
@@ -81,6 +92,12 @@ public:
     bool active() const noexcept { return active_; }
     float process() noexcept;
     void  stop() noexcept { active_ = false; releasing_ = false; }
+
+    // Move the bowed note to `pitchHz` while it sounds (pitch wheel,
+    // glide, vibrato). The string length changes in whole samples, so the
+    // pitch moves in small steps (about 1/8 semitone around 330 Hz).
+    // Real-time safe: the lines never grow past their reserved size.
+    void setPitch(float pitchHz) noexcept;
 
 private:
     void reserveLines();

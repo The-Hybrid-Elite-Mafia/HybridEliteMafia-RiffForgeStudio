@@ -156,19 +156,7 @@ std::vector<float> firstClipMono(hem::ui::EngineGlue& glue, int trackIdx) {
 }
 
 hem::dsp::RiffRepairParams riffParamsFromBus(hem::ui::ParamBus& bus) {
-    using P = hem::ui::ParamId;
-    hem::dsp::RiffRepairParams p;
-    p.transientSensitivity  = bus.get(P::RiffRepair_TransientSensitivity);
-    p.quantizeStrength      = bus.get(P::RiffRepair_WsolaQuantize);
-    p.swing                 = bus.get(P::RiffRepair_WsolaSwing);
-    p.speed                 = bus.get(P::RiffRepair_WsolaSpeed);
-    p.tuneSemitones         = bus.get(P::RiffRepair_TdPsolaTune);
-    p.keyScaleSnapAmount    = bus.get(P::RiffRepair_KeyScaleSnap);
-    p.pitchCorrectionAmount = bus.get(P::RiffRepair_PitchCorrectionAmount);
-    p.fineTuneCents         = bus.get(P::RiffRepair_FineTune);
-    p.formantLock           = bus.get(P::RiffRepair_TdPsolaFormantLock) >= 0.5f;
-    p.key                   = static_cast<int>(std::lround(bus.get(P::SessionKey)));
-    return p;
+    return hem::ui::EngineGlue::riffParams(bus);
 }
 
 } // namespace
@@ -184,7 +172,14 @@ std::string runRiffExtract(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
         return "[MIDI] Extract: no audio clip on track 1 to analyze.";
 
     const double bpm = static_cast<double>(bus.get(hem::ui::ParamId::SessionBpm));
-    const hem::dsp::RiffRepairParams rp = riffParamsFromBus(bus);
+    // Track 1 already plays the repaired riff (the Riff Lab renders it
+    // live), so extract exactly what is heard: no second repair pass.
+    hem::dsp::RiffRepairParams rp = riffParamsFromBus(bus);
+    rp.quantizeStrength      = 0.0f;
+    rp.speed                 = 1.0f;
+    rp.tuneSemitones         = 0.0f;
+    rp.fineTuneCents         = 0.0f;
+    rp.pitchCorrectionAmount = 0.0f;
 
     hem::dsp::RiffRepair repair;
     repair.init(glue.timeline().sampleRate());

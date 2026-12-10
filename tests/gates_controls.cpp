@@ -10,6 +10,7 @@
 #include "audio/AudioIo.hpp"
 #include "core/DbHelpers.hpp"
 #include "daw/Timeline.hpp"
+#include "dsp/Yin.hpp"
 #include "midi/PatternForge.hpp"
 #include "ui/ControlInput.hpp"
 #include "ui/ControlManifest.hpp"
@@ -976,6 +977,115 @@ void gate_Forge_SubKnobs() {
           " glided start=" + fmt(static_cast<float>(fGlided)));
 }
 
+// Pitch wheel, mod-wheel vibrato and glide act on a SOUNDING note, live, on
+// every instrument mode. Measured with YIN on the rendered audio.
+double yinAt(const std::vector<float>& v, double sr, double atSec) {
+    constexpr std::size_t kN = 2048;
+    std::vector<float> mono(kN, 0.0f);
+    const auto start = static_cast<std::size_t>(atSec * sr);
+    for (std::size_t i = 0; i < kN && 2 * (start + i) < v.size(); ++i) mono[i] = v[2 * (start + i)];
+    hem::dsp::Yin yin(sr, kN);
+    yin.setRange(60.0f, 1500.0f);
+    return static_cast<double>(yin.estimate(mono.data(), kN));
+}
+
+void gate_Forge_WheelsAndGlide() {
+    const double sr = 48000.0;
+    auto setupClean = [](KeyRig& r, int mode) {
+        r.setMode(mode);
+        r.setKnob(ParamId::Phys_SubWeight, 0.3f);
+        r.setKnob(ParamId::Phys_HarmonicDrive, mode == 0 ? 1.0f : 0.0f);  // long-ringing string
+        r.setKnob(ParamId::Phys_PitchEnvelope, 0.0f);
+        r.setKnob(ParamId::Phys_SubSaturation, 0.0f);
+        r.setKnob(ParamId::Phys_BodyResonance, 0.0f);
+        r.setKnob(ParamId::Phys_WoodDamping, 1.0f);
+        r.setKnob(ParamId::Phys_GlideTime, 0.0f);
+        r.setKnob(ParamId::Keyboard_Modulation, 0.0f);
+    };
+    const char* modeName[] = {"string", "fiddle", "808"};
+    const int   modeNote[] = {57, 69, 50};
+
+    // Pitch wheel full up = +2 semitones, on a note that is already sounding.
+    for (int mode = 0; mode < 3; ++mode) {
+        KeyRig flat, bent;
+        setupClean(flat, mode); setupClean(bent, mode);
+        flat.key(modeNote[mode], true); bent.key(modeNote[mode], true);
+        auto a0 = flat.render(static_cast<std::size_t>(sr * 0.1));
+        auto b0 = bent.render(static_cast<std::size_t>(sr * 0.1));
+        bent.setKnob(ParamId::Keyboard_Pitch, 1.0f);           // wheel pushed while the note rings
+        auto a = flat.render(static_cast<std::size_t>(sr * 0.3));
+        auto b = bent.render(static_cast<std::size_t>(sr * 0.3));
+        const double f0 = yinAt(a, sr, 0.15), f1 = yinAt(b, sr, 0.15);
+        const double ratio = f0 > 0.0 ? f1 / f0 : 0.0;
+        const double tol = (mode == 1) ? 0.03 : 0.01;   // fiddle moves in whole-sample steps
+        check(std::fabs(ratio - 1.12246) < tol,
+              (std::string("Pitch wheel: full up bends the sounding ") + modeName[mode] + " +2 semitones").c_str(),
+              fmt(static_cast<float>(f0)) + " Hz -> " + fmt(static_cast<float>(f1)) + " Hz");
+    }
+
+    // Mod wheel: vibrato. The pitch wobbles at full wheel, holds still at 0.
+    for (int mode : {0, 2}) {
+        auto spread = [&](float mod) {
+            KeyRig r; setupClean(r, mode);
+            r.setKnob(ParamId::Keyboard_Modulation, mod);
+            r.key(modeNote[mode], true);
+            auto v = r.render(static_cast<std::size_t>(sr * 0.6));
+            double lo = 1e9, hi = 0.0;
+            // The 808 dies away within ~0.2 s; the string rings on.
+            const double t0 = mode == 2 ? 0.0 : 0.1, t1 = mode == 2 ? 0.12 : 0.5;
+            for (double t = t0; t < t1; t += 0.01) {
+                const double f = yinAt(v, sr, t);
+                if (f > 0.0) { lo = std::min(lo, f); hi = std::max(hi, f); }
+            }
+            return hi > 0.0 ? 1200.0 * std::log2(hi / lo) : 0.0;   // cents
+        };
+        const double still = spread(0.0f), wob = spread(1.0f);
+        check(still < 30.0 && wob > still + 50.0,
+              (std::string("Mod wheel: full = vibrato on the ") + modeName[mode] + ", none at 0").c_str(),
+              "pitch spread " + fmt(static_cast<float>(still)) + " cents -> " + fmt(static_cast<float>(wob)) + " cents");
+    }
+
+    // Glide (fiddle): a key pressed while another is held slides up to its
+    // pitch; with glide 0 it lands on pitch at once; a single note never
+    // slides. (The fiddle lets go of the old note in 60 ms, so the new one
+    // can be measured on its own; the string uses the same slide code.)
+    auto slideAt = [&](float glide, bool legato) {
+        KeyRig r; setupClean(r, 1);
+        r.setKnob(ParamId::Phys_GlideTime, glide);
+        if (legato) { r.key(57, true); r.render(static_cast<std::size_t>(sr * 0.2)); }
+        r.key(69, true);
+        auto head = r.render(512);                       // new key goes down first...
+        if (legato) r.key(57, false);                    // ...then the old one comes up
+        auto v = r.render(static_cast<std::size_t>(sr * 0.4));
+        v.insert(v.begin(), head.begin(), head.end());
+        return yinAt(v, sr, 0.1);
+    };
+    const double instant = slideAt(0.0f, true), slid = slideAt(1.0f, true), single = slideAt(1.0f, false);
+    check(std::fabs(instant - single) < 8.0 && single > 400.0 && slid > 220.0 && slid < 0.8 * single,
+          "Glide: a legato fiddle note slides up from the held note; glide 0 or a single note lands on pitch",
+          "100 ms in: glide0 " + fmt(static_cast<float>(instant)) + " Hz, glide1 " + fmt(static_cast<float>(slid)) +
+          " Hz, single " + fmt(static_cast<float>(single)) + " Hz");
+
+    // All of it stays allocation-free on the audio thread.
+    {
+        KeyRig r; setupClean(r, 1);
+        r.setKnob(ParamId::Keyboard_Modulation, 1.0f);
+        r.setKnob(ParamId::Phys_GlideTime, 0.5f);
+        r.key(62, true); r.key(69, true);
+        r.render(4096);
+        std::vector<float> buf(1024);
+        const auto before = threadAllocCounts();
+        for (int i = 0; i < 400; ++i) {
+            r.setKnob(ParamId::Keyboard_Pitch, static_cast<float>(i % 40) / 20.0f - 1.0f);
+            r.glue.sync(r.bus);
+            r.io.process(nullptr, buf.data(), 512);
+        }
+        const auto after = threadAllocCounts();
+        check(after.allocs == before.allocs, "Pitch wheel + vibrato + glide: zero heap activity on the audio path",
+              std::to_string(after.allocs - before.allocs) + " allocs");
+    }
+}
+
 } // namespace
 
 void runControlGates() {
@@ -993,6 +1103,7 @@ void runControlGates() {
     gate_Forge_Mode();
     gate_Forge_PluckKnobs();
     gate_Forge_SubKnobs();
+    gate_Forge_WheelsAndGlide();
 }
 
 } // namespace hem::test

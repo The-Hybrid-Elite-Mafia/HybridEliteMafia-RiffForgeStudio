@@ -108,14 +108,14 @@ ParamSpec paramSpec(ParamId p) noexcept {
 
         // Tab 1: Riff Repair
         case ParamId::RiffRepair_TransientSensitivity: return continuous(0.0f, 1.0f, 0.5f);
-        case ParamId::RiffRepair_WsolaQuantize:        return continuous(0.0f, 1.0f, 1.0f);
+        case ParamId::RiffRepair_WsolaQuantize:        return continuous(0.0f, 1.0f, 0.0f);   // neutral: riff untouched
         case ParamId::RiffRepair_WsolaSwing:           return continuous(0.5f, 0.75f, 0.5f);
         case ParamId::RiffRepair_TdPsolaTune:          return continuous(-12.0f, 12.0f, 0.0f);   // semitones
         case ParamId::RiffRepair_WsolaSpeed:           return continuous(0.5f, 2.0f, 1.0f);
         case ParamId::RiffRepair_TdPsolaFormantLock:   return continuous(0.0f, 1.0f, 1.0f);
-        case ParamId::RiffRepair_KeyScaleSnap:         return continuous(0.0f, 1.0f, 1.0f);
+        case ParamId::RiffRepair_KeyScaleSnap:         return continuous(0.0f, 1.0f, 1.0f);   // how far toward the key
         case ParamId::RiffRepair_FineTune:             return continuous(-100.0f, 100.0f, 0.0f); // cents
-        case ParamId::RiffRepair_PitchCorrectionAmount:return continuous(0.0f, 1.0f, 1.0f);
+        case ParamId::RiffRepair_PitchCorrectionAmount:return continuous(0.0f, 1.0f, 0.0f);   // neutral: no correction
         case ParamId::RiffRepair_ExtractAudioToMidi:   return trigger();
         case ParamId::Track_MasterFader:               return continuous(0.0f, 1.0f, 0.75f);
         case ParamId::Track_RecordArm:                 return toggle(false);
