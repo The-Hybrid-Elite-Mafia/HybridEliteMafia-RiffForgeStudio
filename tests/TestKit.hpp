@@ -24,5 +24,6 @@ void runAsioGates();
 void runVst3Gates();
 void runMixerGates();
 void runRiffRepairGates();
+void runBeatGates();
 
 } // namespace hem::test

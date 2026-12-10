@@ -60,6 +60,9 @@ public:
     hem::dsp::KarplusStrong&     karplus()         noexcept { return karplus_; }
     hem::dsp::BowedString&       bowed()           noexcept { return bowed_; }
     hem::dsp::Sub808&            sub808()          noexcept { return sub808_; }
+    // Beat Forge lanes 02 TRAP HI-HATS and 04 SLIDE GTR PERC.
+    hem::dsp::HiHat&             hiHat()           noexcept { return hiHat_; }
+    hem::dsp::KarplusStrong&     slidePerc()       noexcept { return slidePerc_; }
     // Instrument Forge keyboard synth. The UI thread pushes key presses via
     // sync(); the audio thread calls applyPendingNotes() once per block to
     // drain them and refresh the knob values, then process() per sample.
@@ -107,6 +110,15 @@ public:
     // Audio thread: pin the published beat pattern for one block.
     BeatPin beatSnapshot() const noexcept { return beatCell_.pin(); }
 
+    // Beat Forge settings the audio thread reads once per block.
+    struct BeatControls {
+        std::array<float, kBeatLanes> laneGain{};      // row volume, 1.0 = default level
+        std::array<float, kBeatLanes> lanePitch{};     // pitch ratio, 1.0 = no shift
+        int   patternLength = 32;                      // 8 / 16 / 24 / 32 steps
+        float stepScale     = 1.0f;                    // 2 = 1/8, 1 = 1/16, 0.5 = 1/32
+    };
+    BeatControls beatControls() const noexcept;
+
     // One mixer strip, ready to apply: `gain` is linear and already
     // includes the fader taper and the input trim.
     struct StripParams {
@@ -143,6 +155,8 @@ public:
 private:
     void publishBeatPattern();
     void syncKeyboard(ParamBus& bus);
+    void syncBeat(ParamBus& bus);
+    void writePatternToBus(ParamBus& bus);
 
     double                       sr_;
     hem::Transport               transport_;
@@ -152,6 +166,8 @@ private:
     hem::dsp::KarplusStrong      karplus_;
     hem::dsp::BowedString        bowed_;
     hem::dsp::Sub808             sub808_;
+    hem::dsp::HiHat              hiHat_;
+    hem::dsp::KarplusStrong      slidePerc_;
     hem::ai::TagSet              aceTags_;
     // Tags set by a preset that have no on-screen chip (e.g. the
     // Instrumental-Only preset's "instrumental"/"no vocals"). The per-tick
@@ -162,6 +178,19 @@ private:
     // so the one-click generator makes a fresh country-trap variation rather
     // than regenerating the identical default pattern.
     std::uint32_t                beatGenSeed_ = 0xC0FFEEu;
+    // Pads and row buttons mirror the pattern both ways. setBeatPattern()
+    // bumps patternVersion_; the next sync() writes the pattern onto the
+    // pads. Otherwise a pad whose value differs from padShadow_ was clicked
+    // and edits the pattern. (UI thread only.)
+    std::uint64_t                patternVersion_ = 0;
+    std::uint64_t                syncedVersion_  = ~std::uint64_t{0};
+    std::array<bool, kBeatLanes * kBeatSteps> padShadow_{};
+    std::array<bool, kBeatLanes>  muteShadow_{};
+    std::array<bool, kBeatLanes>  soloShadow_{};
+    std::array<std::atomic<float>, kBeatLanes> laneGain_{};
+    std::array<std::atomic<float>, kBeatLanes> lanePitch_{};
+    std::atomic<int>             patternLength_{32};
+    std::atomic<float>           stepScale_{1.0f};
     hem::Timeline                timeline_;
 
     struct StripAtomics {

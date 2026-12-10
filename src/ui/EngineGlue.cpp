@@ -37,7 +37,11 @@ EngineGlue::EngineGlue(double sampleRate)
     karplus_.setSampleRate(sampleRate);
     bowed_.setSampleRate(sampleRate);
     sub808_.setSampleRate(sampleRate);
+    hiHat_.setSampleRate(sampleRate);
+    slidePerc_.setSampleRate(sampleRate);
     kbSynth_.setSampleRate(sampleRate);
+    for (auto& g : laneGain_)  g.store(1.0f, std::memory_order_relaxed);
+    for (auto& p : lanePitch_) p.store(1.0f, std::memory_order_relaxed);
     setBeatPattern(hem::midi::generateCountryTrapPattern());
 
     std::string err;
@@ -52,6 +56,7 @@ void EngineGlue::publishBeatPattern() {
 
 void EngineGlue::setBeatPattern(const hem::midi::BeatPattern& p) {
     beatPattern_ = p;
+    ++patternVersion_;          // the next sync() shows it on the pads
     publishBeatPattern();
 }
 
@@ -196,6 +201,84 @@ void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     physGlide_.store(other.physGlide_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physWoodDamp_.store(other.physWoodDamp_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physMode_.store(other.physMode_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    for (int l = 0; l < kBeatLanes; ++l) {
+        const auto i = static_cast<std::size_t>(l);
+        laneGain_[i].store(other.laneGain_[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+        lanePitch_[i].store(other.lanePitch_[i].load(std::memory_order_relaxed), std::memory_order_relaxed);
+    }
+    patternLength_.store(other.patternLength_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    stepScale_.store(other.stepScale_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+EngineGlue::BeatControls EngineGlue::beatControls() const noexcept {
+    BeatControls c;
+    for (int l = 0; l < kBeatLanes; ++l) {
+        const auto i = static_cast<std::size_t>(l);
+        c.laneGain[i]  = laneGain_[i].load(std::memory_order_relaxed);
+        c.lanePitch[i] = lanePitch_[i].load(std::memory_order_relaxed);
+    }
+    c.patternLength = patternLength_.load(std::memory_order_relaxed);
+    c.stepScale     = stepScale_.load(std::memory_order_relaxed);
+    return c;
+}
+
+void EngineGlue::writePatternToBus(ParamBus& bus) {
+    for (int l = 0; l < kBeatLanes; ++l) {
+        const auto& row = beatPattern_.row(static_cast<hem::midi::DrumLane>(l));
+        for (int st = 0; st < kBeatSteps; ++st) {
+            const bool on = row.steps[static_cast<std::size_t>(st)].on;
+            bus.set(beatStepParam(l, st), on ? 1.0f : 0.0f);
+            padShadow_[static_cast<std::size_t>(l * kBeatSteps + st)] = on;
+        }
+        bus.set(beatRowParam(l, BeatRowField::Mute), row.muted ? 1.0f : 0.0f);
+        bus.set(beatRowParam(l, BeatRowField::Solo), row.solo  ? 1.0f : 0.0f);
+        muteShadow_[static_cast<std::size_t>(l)] = row.muted;
+        soloShadow_[static_cast<std::size_t>(l)] = row.solo;
+    }
+}
+
+void EngineGlue::syncBeat(ParamBus& bus) {
+    // Row volume (0..1, default 0.8 = the lane's normal level) and pitch
+    // (semitones), Pattern Length and Step Resolution.
+    for (int l = 0; l < kBeatLanes; ++l) {
+        const auto i = static_cast<std::size_t>(l);
+        const float vol  = std::clamp(bus.get(beatRowParam(l, BeatRowField::Volume)), 0.0f, 1.0f);
+        const float semi = std::clamp(bus.get(beatRowParam(l, BeatRowField::Pitch)), -12.0f, 12.0f);
+        laneGain_[i].store(vol / 0.8f, std::memory_order_relaxed);
+        lanePitch_[i].store(std::exp2(semi / 12.0f), std::memory_order_relaxed);
+    }
+    const int len = static_cast<int>(std::lround(bus.get(ParamId::Beat_PatternLength)));
+    patternLength_.store(std::clamp(len / 8 * 8, 8, kBeatSteps), std::memory_order_relaxed);
+    const int res = static_cast<int>(std::lround(bus.get(ParamId::Beat_StepResolution)));
+    stepScale_.store(res <= 0 ? 2.0f : (res >= 2 ? 0.5f : 1.0f), std::memory_order_relaxed);
+
+    // A new pattern (generator, NEW, OPEN) shows on the pads.
+    if (syncedVersion_ != patternVersion_) {
+        writePatternToBus(bus);
+        syncedVersion_ = patternVersion_;
+        return;
+    }
+    // Otherwise any pad or row button that differs from what we last
+    // showed was clicked: apply it to the playing pattern.
+    bool changed = false;
+    for (int l = 0; l < kBeatLanes; ++l) {
+        auto& row = beatPattern_.row(static_cast<hem::midi::DrumLane>(l));
+        for (int st = 0; st < kBeatSteps; ++st) {
+            const auto k  = static_cast<std::size_t>(l * kBeatSteps + st);
+            const bool on = bus.get(beatStepParam(l, st)) >= 0.5f;
+            if (on != padShadow_[k]) {
+                row.steps[static_cast<std::size_t>(st)].on = on;
+                padShadow_[k] = on;
+                changed = true;
+            }
+        }
+        const auto i = static_cast<std::size_t>(l);
+        const bool mute = bus.get(beatRowParam(l, BeatRowField::Mute)) >= 0.5f;
+        const bool solo = bus.get(beatRowParam(l, BeatRowField::Solo)) >= 0.5f;
+        if (mute != muteShadow_[i]) { row.muted = mute; muteShadow_[i] = mute; changed = true; }
+        if (solo != soloShadow_[i]) { row.solo  = solo; soloShadow_[i] = solo; changed = true; }
+    }
+    if (changed) publishBeatPattern();
 }
 
 void EngineGlue::setStripSolo(int s, bool on) noexcept {
@@ -313,6 +396,7 @@ void EngineGlue::sync(ParamBus& bus) {
         setBeatPattern(hem::midi::generateCountryTrapPattern(beatGenSeed_));
     }
 
+    syncBeat(bus);
     syncKeyboard(bus);
 }
 

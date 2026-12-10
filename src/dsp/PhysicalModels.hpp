@@ -105,6 +105,35 @@ private:
 // Sine oscillator with pitch envelope (frequency droop), soft-clip
 // harmonic drive, and amplitude ADSR-like envelope.
 // -----------------------------------------------------------------------
+// Trap hi-hat: six detuned square oscillators (the classic metallic
+// cluster) through a high-pass and a fast exponential decay. Deterministic,
+// no heap, safe on the audio thread.
+class HiHat {
+public:
+    void setSampleRate(double sr) noexcept { sampleRate_ = (sr > 0.0) ? sr : 48000.0; }
+    // velocity 0..1; decaySeconds ~0.04 closed, ~0.25 open.
+    void trigger(float velocity = 1.0f, float decaySeconds = 0.045f) noexcept;
+    bool  active() const noexcept { return active_; }
+    float process() noexcept;
+    // Full reset, so STOP -> PLAY replays bit for bit.
+    void  stop() noexcept {
+        active_ = false; amp_ = 0.0f;
+        for (float& p : phase_) p = 0.0f;
+        hpX_ = hpY_ = hpX2_ = hpY2_ = 0.0f;
+    }
+
+private:
+    double sampleRate_ = 48000.0;
+    float  phase_[6]   = {0, 0, 0, 0, 0, 0};
+    float  amp_        = 0.0f;
+    float  decay_      = 0.999f;
+    float  hpX_        = 0.0f;
+    float  hpY_        = 0.0f;
+    float  hpY2_       = 0.0f;
+    float  hpX2_       = 0.0f;
+    bool   active_     = false;
+};
+
 class Sub808 {
 public:
     void setSampleRate(double sr) noexcept { sampleRate_ = (sr > 0.0) ? sr : 48000.0; }

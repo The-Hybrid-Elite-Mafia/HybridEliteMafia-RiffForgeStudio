@@ -231,7 +231,7 @@ if(HEM_BUILD_TESTS)
     add_executable(forge_verification
         tests/forge_verification.cpp
         tests/gates_realtime.cpp tests/gates_transport.cpp tests/gates_controls.cpp tests/gates_bounce.cpp tests/gates_limiter.cpp
-        tests/gates_asio.cpp tests/gates_vst3.cpp tests/gates_mixer.cpp tests/gates_riffrepair.cpp
+        tests/gates_asio.cpp tests/gates_vst3.cpp tests/gates_mixer.cpp tests/gates_riffrepair.cpp tests/gates_beat.cpp
         tests/AllocProbe.cpp)
     target_link_libraries(forge_verification PRIVATE hem_core)
     target_include_directories(forge_verification PRIVATE

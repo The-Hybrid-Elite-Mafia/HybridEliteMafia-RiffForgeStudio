@@ -256,9 +256,12 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
 
 void AudioIo::stopVoices() noexcept {
     fiddleOffAt_ = -1;
+    rollAt_.fill(-1);
     glue_.sub808().stop();
     glue_.karplus().stop();
     glue_.bowed().stop();
+    glue_.hiHat().stop();
+    glue_.slidePerc().stop();
     clickRemain_ = 0;
 }
 
@@ -285,7 +288,12 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
 
     const float bpm = std::max(30.0f,
                                std::min(300.0f, bus_.get(hem::ui::ParamId::SessionBpm)));
-    const double stepSamples = sr_ * 60.0 / static_cast<double>(bpm) / 4.0;  // 1/16
+    // Beat Forge settings for this chunk: step length follows Step
+    // Resolution (1/8, 1/16, 1/32); the pattern wraps at Pattern Length.
+    const auto beatCtl = glue_.beatControls();
+    const double stepSamples = sr_ * 60.0 / static_cast<double>(bpm) / 4.0
+                             * static_cast<double>(beatCtl.stepScale);
+    const float rollFlam = std::clamp(bus_.get(hem::ui::ParamId::Beat_RollFlam), 0.0f, 1.0f);
 
     // Beat-groove controls (read once per chunk).
     const float grooveSwing  = bus_.get(hem::ui::ParamId::Beat_Swing);
@@ -398,10 +406,48 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     const float dMaster = (master - prevMaster_) * invN;
     const float dMon    = (monitor - prevMonitor_) * invN;
 
-    const auto& r808    = bp.row(hem::midi::DrumLane::Deep808Sub);
-    const auto& rBanjo  = bp.row(hem::midi::DrumLane::BanjoRoll);
-    const auto& rFiddle = bp.row(hem::midi::DrumLane::FiddleChop);
     const int clickLen = std::max(1, static_cast<int>(sr_ * kClickSeconds));
+    // Instrument Forge settings shape the lanes the Beat Forge plays.
+    const hem::dsp::ForgeParams forge = glue_.forgeParams();
+    // Row mute / solo: with any lane soloed, only soloed lanes play.
+    bool anyLaneSolo = false;
+    for (int l = 0; l < hem::midi::kDrumLanes; ++l)
+        anyLaneSolo = anyLaneSolo || bp.row(static_cast<hem::midi::DrumLane>(l)).solo;
+    const auto laneOn = [&](int l) {
+        const auto& row = bp.row(static_cast<hem::midi::DrumLane>(l));
+        return !row.muted && (!anyLaneSolo || row.solo);
+    };
+    // One hit on lane `l` at velocity `vel`.
+    const auto fireLane = [&](int l, float vel, std::int64_t stepIndex) {
+        const auto i = static_cast<std::size_t>(l);
+        const float v = vel * beatCtl.laneGain[i];
+        const float f = beatCtl.lanePitch[i];
+        switch (l) {
+            case 0:  // 01 DEEP 808 SUB
+                glue_.sub808().trigger(55.0f * f, snap.physSubWeight, snap.physHarmDrive,
+                                       forge.pitchEnvelope, v);
+                break;
+            case 1:  // 02 TRAP HI-HATS: tight closed hat
+                glue_.hiHat().trigger(v, 0.045f / std::max(0.5f, f));
+                break;
+            case 2:  // 03 BANJO ROLL
+                glue_.karplus().pluck(220.0f * f, snap.physHarmDrive, forge.pickPosition,
+                                      std::max(0.25f, snap.physTension), v,
+                                      forge.exciterType, forge.fretBuzz);
+                break;
+            case 3:  // 04 SLIDE GTR PERC: a short muted D3 slap, bright pick
+                glue_.slidePerc().pluck(146.83f * f, 0.85f, 0.18f,
+                                        std::max(0.25f, snap.physTension), v,
+                                        0.6f, forge.fretBuzz);
+                break;
+            case 4:  // 05 FIDDLE CHOP: bowed for one step, then the bow lifts
+                glue_.bowed().bow(330.0f * f, snap.physTension, 0.5f, v);
+                fiddleOffAt_ = stepSampleAt(stepIndex + 1, stepSamples_);
+                break;
+            default: break;
+        }
+    };
+    const int patLen = std::clamp(beatCtl.patternLength, 1, 32);
 
     for (std::size_t i = 0; i < n; ++i) {
         if (rolling) {
@@ -412,8 +458,16 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
                 glue_.bowed().release();
                 fiddleOffAt_ = -1;
             }
+            // Roll/Flam repeats that are due now.
+            for (int l = 0; l < hem::midi::kDrumLanes; ++l) {
+                auto& at = rollAt_[static_cast<std::size_t>(l)];
+                if (at >= 0 && now >= at) {
+                    fireLane(l, rollVel_[static_cast<std::size_t>(l)], nextStep_);
+                    at = -1;
+                }
+            }
             while (now >= nextStepSample_ && nextStepSample_ < triggerEnd_) {
-                const auto step = static_cast<std::size_t>(nextStep_ % 32);
+                const auto step = static_cast<std::size_t>(nextStep_ % patLen);
                 const StepGroove gv = grooveFor(nextStep_, stepSamples_,
                                                 grooveSwing, grooveAccent,
                                                 grooveHuman, grooveProb);
@@ -426,18 +480,16 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
                     clickRemain_ = clickLen;
                 }
                 if (gv.play) {
-                    if (r808.steps[step].on) {
-                        glue_.sub808().trigger(55.0f, snap.physSubWeight,
-                                               snap.physHarmDrive, 0.5f, gv.velocity);
-                    }
-                    if (rBanjo.steps[step].on) {
-                        glue_.karplus().pluck(220.0f, snap.physHarmDrive, 0.5f,
-                                              std::max(0.25f, snap.physTension), gv.velocity);
-                    }
-                    if (rFiddle.steps[step].on) {
-                        // A chop: bowed for one step, then the bow lifts.
-                        glue_.bowed().bow(330.0f, snap.physTension, 0.5f, gv.velocity);
-                        fiddleOffAt_ = stepSampleAt(nextStep_ + 1, stepSamples_);
+                    for (int l = 0; l < hem::midi::kDrumLanes; ++l) {
+                        if (!laneOn(l)) continue;
+                        if (!bp.row(static_cast<hem::midi::DrumLane>(l)).steps[step].on) continue;
+                        fireLane(l, gv.velocity, nextStep_);
+                        // Roll/Flam: a softer repeat up to half a step later.
+                        if (rollFlam > 0.0f) {
+                            rollAt_[static_cast<std::size_t>(l)] = now + std::max<std::int64_t>(1,
+                                static_cast<std::int64_t>(static_cast<double>(rollFlam) * 0.5 * stepSamples_));
+                            rollVel_[static_cast<std::size_t>(l)] = gv.velocity * 0.6f;
+                        }
                     }
                 }
                 ++nextStep_;
@@ -453,6 +505,8 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         mono += glue_.sub808().process();
         mono += glue_.karplus().process();
         mono += glue_.bowed().process();
+        mono += 0.35f * glue_.hiHat().process();
+        mono += 0.6f  * glue_.slidePerc().process();
         mono *= 0.33f;
 
         // Metronome click.

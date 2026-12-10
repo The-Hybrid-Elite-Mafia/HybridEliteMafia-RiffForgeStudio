@@ -163,6 +163,9 @@ private:
     std::int64_t           nextStepSample_ = 0;
     std::int64_t           triggerEnd_     = INT64_MAX;
     std::int64_t           fiddleOffAt_    = -1;   // song position to lift the bow
+    // Roll/Flam: one pending repeat hit per beat lane (-1 = none).
+    std::array<std::int64_t, 5> rollAt_{-1, -1, -1, -1, -1};
+    std::array<float, 5>        rollVel_{};
 
     // Master true-peak limiter (-1 dBTP) in place of a hard clip. After
     // the music stops it keeps running on silence until its delay line

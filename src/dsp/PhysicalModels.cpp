@@ -194,4 +194,35 @@ float Sub808::process() noexcept {
     return s;
 }
 
+// ---- HiHat ---------------------------------------------------------------
+
+void HiHat::trigger(float velocity, float decaySeconds) noexcept {
+    amp_    = std::clamp(velocity, 0.0f, 1.25f);
+    const double tau = std::max(0.005, static_cast<double>(decaySeconds));
+    decay_  = static_cast<float>(std::exp(-1.0 / (tau * sampleRate_)));
+    active_ = true;
+}
+
+float HiHat::process() noexcept {
+    if (!active_) return 0.0f;
+    // Six inharmonic square partials (ratios of the classic metal cluster).
+    static constexpr float kHz[6] = {205.3f, 304.4f, 369.6f, 522.7f, 540.0f, 800.0f};
+    const float inv = static_cast<float>(1.0 / sampleRate_);
+    float sum = 0.0f;
+    for (int i = 0; i < 6; ++i) {
+        phase_[i] += kHz[i] * 8.0f * inv;   // up an octave x3: a bright, tight hat
+        if (phase_[i] >= 1.0f) phase_[i] -= 1.0f;
+        sum += (phase_[i] < 0.5f) ? 1.0f : -1.0f;
+    }
+    sum *= (1.0f / 6.0f);
+    // Two first-order high-passes (~6 kHz) strip the low body.
+    const float a = 0.55f;
+    hpY_  = a * (hpY_ + sum - hpX_);   hpX_  = sum;
+    hpY2_ = a * (hpY2_ + hpY_ - hpX2_); hpX2_ = hpY_;
+    const float out = hpY2_ * amp_;
+    amp_ *= decay_;
+    if (amp_ < 1.0e-4f) { active_ = false; amp_ = 0.0f; }
+    return out;
+}
+
 } // namespace hem::dsp

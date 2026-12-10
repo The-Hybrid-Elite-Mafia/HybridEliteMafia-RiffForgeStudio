@@ -7,6 +7,20 @@
 //     ->  AudioIo::processBlock()  (the real audio callback)
 // No sound card, no window. Everything is measured, nothing is assumed.
 //
+// Version 2 (Dec 10 2026, Steven's call to retire ASIO; harness bugs fixed):
+//   * clicks go through the app's own mouse code (hem::ui::ControlInput),
+//     pressed at the centre of the control; piano keys are held down for
+//     the whole render, the way they are played. v1 copied the app's OLD
+//     click rule (flip + fire), which could not switch a lit pad off.
+//   * knobs / faders are swept across their real range (paramSpec min..max).
+//     v1 swept raw 0..1, outside e.g. Swing's 0.50..0.75 range.
+//   * a control that changes nothing on its own is measured once more with
+//     one keyboard key held (C4): pitch wheel, chord mode, synth knobs only
+//     act on a sounding note. Passing that way reads WORKS-WHEN key held.
+//   * ASIO is no longer required (Steven uses a class-compliant USB sound
+//     card through WASAPI); the driver list is still reported.
+//   Pass/fail rules, thresholds and the sound comparison are unchanged.
+//
 // What it checks:
 //   1. CONTROLS  Every control in the real ControlManifest (unique ParamIds).
 //                Knobs / faders / sliders are swept 0, .25, .5, .75, 1 (or
@@ -52,6 +66,7 @@
 #include "project/BounceEngine.hpp"
 #include "project/ProjectCommands.hpp"
 #include "project/WavIo.hpp"
+#include "ui/ControlInput.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
@@ -359,7 +374,15 @@ struct Action {
     enum class Type { None, Set, Click } type = Type::None;
     ParamId param{};
     float   value = 0.0f;
+    // Click: where the app's mouse lands, and whether the button stays down
+    // for the whole render (piano keys / gates).
+    hem::ui::Tab  tab{};
+    hem::ui::Rect rect{};
+    bool          hold = false;
 };
+
+// Context for controls that only act on a sounding note: hold C4.
+constexpr int kContextKey = 60;
 
 struct RenderResult {
     Stereo           audio;
@@ -374,22 +397,28 @@ struct RenderResult {
 int g_renderCounter = 0;
 
 RenderResult render(const std::string& clipPath, const fs::path& scratch,
-                    const Action& act, double seconds) {
+                    const Action& act, double seconds, bool holdKey = false) {
     const std::string projDir = (scratch / ("proj_" + std::to_string(g_renderCounter++))).string();
     // PLAY can only show what it does from a stopped transport.
     const bool startPlaying = !(act.type == Action::Type::Click && act.param == ParamId::TransportPlay);
     Rig rig(kSr, kBlock, clipPath, projDir, startPlaying);
     RenderResult r;
+    if (holdKey) {
+        rig.bus.set(hem::ui::keyboardKeyParam(kContextKey), 1.0f);
+        rig.glue->sync(rig.bus);
+    }
     r.before = fingerprint(rig);
 
+    hem::ui::ControlInput input(rig.bus);
+    bool pressed = false;
     if (act.type == Action::Type::Set) {
         rig.bus.set(act.param, act.value);
     } else if (act.type == Action::Type::Click) {
-        // Exactly what the app's mouse handler does on a click today:
-        // flip the stored value between 0 and 1, then fire the trigger.
-        const float cur = rig.bus.get(act.param);
-        rig.bus.set(act.param, cur >= 0.5f ? 0.0f : 1.0f);
-        rig.bus.fire(act.param);
+        // The app's own mouse code, pressed at the control's centre.
+        const double cx = act.rect.x + act.rect.w * 0.5;
+        const double cy = act.rect.y + act.rect.h * 0.5;
+        pressed = input.press(act.tab, cx, cy) != nullptr;
+        if (pressed && !act.hold) input.release();
     }
 
     const std::size_t total = std::size_t(seconds * kSr);
@@ -413,9 +442,10 @@ RenderResult render(const std::string& clipPath, const fs::path& scratch,
         }
         done += n;
     }
+    if (pressed && act.hold) input.release();
     r.after = fingerprint(rig);
     if (act.type == Action::Type::Click)
-        r.triggerConsumed = rig.bus.get(act.param) < 0.5f;
+        r.triggerConsumed = pressed;
     return r;
 }
 
@@ -514,6 +544,8 @@ struct ControlInfo {
     std::string      name;
     hem::ui::Tab     tab{};
     SpriteKind       sprite{};
+    hem::ui::Rect    rect{};
+    bool             gate = false;   // held while pressed (piano keys)
     int              placements = 0;
 };
 
@@ -529,6 +561,8 @@ std::vector<ControlInfo> uniqueControls() {
             c.name   = std::string(d.name);
             c.tab    = d.tab;
             c.sprite = d.sprite;
+            c.rect   = d.rect;
+            c.gate   = hem::ui::controlKind(d) == hem::ui::ControlKind::Gate;
         }
         ++c.placements;
     }
@@ -557,59 +591,93 @@ int measureOneControl(int paramId, const fs::path& scratch, const std::string& c
         status = "METER";
         note = "display only";
     } else {
-        // PLAY is judged against a stopped baseline; everything else against PLAYING.
-        const bool isPlay = c.param == ParamId::TransportPlay;
-        const auto baseline = isPlay
-            ? render(clipPath, scratch, {Action::Type::Click, ParamId::TransportStop, 1.0f}, seconds)
-            : render(clipPath, scratch, {}, seconds);
-        if (k == Kind::Continuous) {
-            // Most controls are 0..1; a few store real units (BPM 120, 16
-            // steps, 180 s...). For those, sweep around the default instead.
-            hem::ui::ParamBus defaults;
-            const float def = defaults.get(c.param);
-            std::vector<float> vals;
-            if (def > 1.0f) vals = {def * 0.5f, def * 0.75f, def * 1.25f, def * 1.5f, def * 2.0f};
-            else            vals = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+        // One full measurement; `key` = hold C4 for the whole render.
+        auto measure = [&](bool key) {
+            status.clear(); valuesTested.clear(); changes.clear(); other.clear(); note.clear();
+            distinct = 0;
+            // PLAY is judged against a stopped baseline; everything else against PLAYING.
+            const bool isPlay = c.param == ParamId::TransportPlay;
+            RenderResult baseline;
+            if (isPlay) {
+                const ControlInfo* stop = nullptr;
+                for (auto& o : controls) if (o.param == ParamId::TransportStop) stop = &o;
+                Action a{Action::Type::Click, ParamId::TransportStop, 1.0f,
+                         stop ? stop->tab : c.tab, stop ? stop->rect : hem::ui::Rect{}, false};
+                baseline = render(clipPath, scratch, a, seconds, key);
+            } else {
+                baseline = render(clipPath, scratch, {}, seconds, key);
+            }
+            if (k == Kind::Continuous) {
+                // Sweep the control's real range when the app defines one;
+                // otherwise 0..1 (or around the default for unit values).
+                const hem::ui::ParamSpec spec = hem::ui::paramSpec(c.param);
+                hem::ui::ParamBus defaults;
+                const float def = defaults.get(c.param);
+                std::vector<float> vals;
+                if (spec.known && spec.max > spec.min) {
+                    for (float f : {0.0f, 0.25f, 0.5f, 0.75f, 1.0f})
+                        vals.push_back(spec.min + f * (spec.max - spec.min));
+                } else if (def > 1.0f) {
+                    vals = {def * 0.5f, def * 0.75f, def * 1.25f, def * 1.5f, def * 2.0f};
+                } else {
+                    vals = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+                }
 
-            std::vector<RenderResult> rs;
-            for (float v : vals) {
-                rs.push_back(render(clipPath, scratch, {Action::Type::Set, c.param, v}, seconds));
-                valuesTested += (valuesTested.empty() ? "" : ",") + fmt2(double(v));
-                changes      += (changes.empty() ? "" : ",") + fmt1(diffDb(rs.back().audio, baseline.audio));
-            }
-            // How many different sounds did the 5 settings make?
-            std::vector<std::size_t> reps;
-            for (std::size_t i = 0; i < rs.size(); ++i) {
-                bool same = false;
-                for (auto j : reps)
-                    if (diffDb(rs[i].audio, rs[j].audio) <= kThresh) { same = true; break; }
-                if (!same) reps.push_back(i);
-            }
-            bool baselineMatched = false, anySound = false, anyOther = false;
-            for (auto& r : rs) {
+                std::vector<RenderResult> rs;
+                for (float v : vals) {
+                    rs.push_back(render(clipPath, scratch, {Action::Type::Set, c.param, v}, seconds, key));
+                    valuesTested += (valuesTested.empty() ? "" : ",") + fmt2(double(v));
+                    changes      += (changes.empty() ? "" : ",") + fmt1(diffDb(rs.back().audio, baseline.audio));
+                }
+                // How many different sounds did the 5 settings make?
+                std::vector<std::size_t> reps;
+                for (std::size_t i = 0; i < rs.size(); ++i) {
+                    bool same = false;
+                    for (auto j : reps)
+                        if (diffDb(rs[i].audio, rs[j].audio) <= kThresh) { same = true; break; }
+                    if (!same) reps.push_back(i);
+                }
+                bool baselineMatched = false, anySound = false, anyOther = false;
+                for (auto& r : rs) {
+                    const double d = diffDb(r.audio, baseline.audio);
+                    if (d <= kThresh) baselineMatched = true; else anySound = true;
+                    const auto ch = describeChange(r.before, r.after);
+                    if (!ch.empty()) { anyOther = true; other = ch; }
+                    if (!r.finite) note = "NaN/Inf in output";
+                }
+                distinct = int(reps.size()) + (baselineMatched ? 0 : 1);
+                if (!anySound && !anyOther)      status = "NO EFFECT";
+                else if (!anySound && anyOther)  status = "WORKS";
+                else if (distinct >= 3)          status = "LIVE";
+                else                             status = "SWITCH-ONLY";
+            } else {
+                Action a{Action::Type::Click, c.param, 1.0f, c.tab, c.rect, c.gate};
+                auto r = render(clipPath, scratch, a, seconds, key);
+                valuesTested = c.gate ? "press+hold" : "click";
                 const double d = diffDb(r.audio, baseline.audio);
-                if (d <= kThresh) baselineMatched = true; else anySound = true;
-                const auto ch = describeChange(r.before, r.after);
-                if (!ch.empty()) { anyOther = true; other = ch; }
+                changes = fmt1(d);
+                other = describeChange(r.before, r.after);
+                if (!r.statusLine.empty()) other += (other.empty() ? "" : "; ") + std::string("status: ") + r.statusLine;
+                distinct = d > kThresh ? 2 : 1;
                 if (!r.finite) note = "NaN/Inf in output";
+                status = (d > kThresh || !other.empty()) ? "WORKS" : "NO EFFECT";
+                if (!r.triggerConsumed && status == "NO EFFECT")
+                    note += (note.empty() ? "" : "; ") + std::string("the app's mouse code did not take the click");
             }
-            distinct = int(reps.size()) + (baselineMatched ? 0 : 1);
-            if (!anySound && !anyOther)      status = "NO EFFECT";
-            else if (!anySound && anyOther)  status = "WORKS";
-            else if (distinct >= 3)          status = "LIVE";
-            else                             status = "SWITCH-ONLY";
-        } else {
-            auto r = render(clipPath, scratch, {Action::Type::Click, c.param, 1.0f}, seconds);
-            valuesTested = "click";
-            const double d = diffDb(r.audio, baseline.audio);
-            changes = fmt1(d);
-            other = describeChange(r.before, r.after);
-            if (!r.statusLine.empty()) other += (other.empty() ? "" : "; ") + std::string("status: ") + r.statusLine;
-            distinct = d > kThresh ? 2 : 1;
-            if (!r.finite) note = "NaN/Inf in output";
-            status = (d > kThresh || !other.empty()) ? "WORKS" : "NO EFFECT";
-            if (!r.triggerConsumed && status == "NO EFFECT")
-                note += (note.empty() ? "" : "; ") + std::string("click never read by the engine");
+        };
+        measure(false);
+        if (status == "NO EFFECT" || status == "SWITCH-ONLY") {
+            const std::string firstStatus = status;
+            const std::string firstChanges = changes;
+            measure(true);
+            if (status == "NO EFFECT" || status == "SWITCH-ONLY") {
+                status = firstStatus;                 // report the plain result
+                note += (note.empty() ? "" : "; ") + std::string("also nothing with a key held");
+                changes = firstChanges;
+            } else {
+                note += (note.empty() ? "" : "; ") + std::string("needs a sounding note: measured with C4 held");
+                status = (status == "LIVE") ? "LIVE-WHEN key held" : "WORKS-WHEN key held";
+            }
         }
     }
     for (auto* f : {&other, &note}) for (auto& ch : *f) if (ch == '\t' || ch == '\n') ch = ' ';
@@ -662,7 +730,8 @@ void testControls(Report& rep, const std::string& clipPath, const fs::path& scra
         fs::remove_all(cdir, ec);
         const std::string status = line.substr(0, line.find('\t'));
         ++tally[status];
-        if (status != "LIVE" && status != "WORKS" && status != "METER") lists[status].push_back(c.name);
+        if (status == "NO EFFECT" || status == "SWITCH-ONLY" || status == "FREEZES" || status == "CRASHES")
+            lists[status].push_back(c.name);
         tsv << int(c.param) << '\t' << c.name << '\t' << tabName(c.tab) << '\t' << kindName(kindOf(c.sprite))
             << '\t' << c.placements << '\t' << line << '\n';
         tsv.flush();
@@ -670,9 +739,11 @@ void testControls(Report& rep, const std::string& clipPath, const fs::path& scra
     }
 
     rep.line("  results (full detail in controls.tsv):");
-    for (const char* s : {"LIVE", "SWITCH-ONLY", "WORKS", "NO EFFECT", "FREEZES", "CRASHES", "METER"})
-        rep.line(std::string("    ") + s + std::string(13 - std::string(s).size(), ' ') + std::to_string(tally[s]));
-    const int good = tally["LIVE"] + tally["WORKS"];
+    for (const char* s : {"LIVE", "LIVE-WHEN key held", "SWITCH-ONLY", "WORKS", "WORKS-WHEN key held",
+                          "NO EFFECT", "FREEZES", "CRASHES", "METER"})
+        rep.line(std::string("    ") + s + std::string(std::max<std::size_t>(1, 21 - std::string(s).size()), ' ')
+                 + std::to_string(tally[s]));
+    const int good = tally["LIVE"] + tally["WORKS"] + tally["LIVE-WHEN key held"] + tally["WORKS-WHEN key held"];
     const int bad  = tally["NO EFFECT"] + tally["SWITCH-ONLY"] + tally["FREEZES"] + tally["CRASHES"];
     if (bad == 0) rep.pass("every control does something (" + std::to_string(good) + ")");
     else          rep.fail(std::to_string(bad) + " of " + std::to_string(int(controls.size()) - tally["METER"])
@@ -905,8 +976,9 @@ void testDrivers(Report& rep) {
         if (up.find("ASIO") != std::string::npos) asio = true;
     }
     rep.line("  drivers: " + names);
-    if (asio) rep.pass("ASIO is available");
-    else      rep.fail("ASIO is not available (needed for the Aveek F-5A per the spec)");
+    if (asio) rep.info("ASIO driver available");
+    else      rep.info("no ASIO in this audio library -- not required: Steven uses a USB sound card "
+                       "through WASAPI (decision Dec 10 2026)");
 #else
     rep.info("built without the audio library (HEM_BUILD_AUDIO_IO=OFF), drivers not checked");
 #endif
