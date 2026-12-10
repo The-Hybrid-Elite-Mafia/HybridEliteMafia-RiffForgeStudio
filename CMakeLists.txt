@@ -5,6 +5,10 @@ project(HybridEliteMafia_RiffForgeStudio
         LANGUAGES CXX)
 
 # --- Global policy --------------------------------------------------------
+# Windows: the C/C++ runtime is linked into the EXE, so it starts on a PC
+# without the Visual C++ Redistributable installed (no DLLs to ship).
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+set(USE_MSVC_RUNTIME_LIBRARY_DLL OFF CACHE BOOL "GLFW: static MSVC runtime" FORCE)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
