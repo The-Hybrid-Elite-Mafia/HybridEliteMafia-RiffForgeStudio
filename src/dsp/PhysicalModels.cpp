@@ -61,8 +61,11 @@ void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, f
 
     damping_   = 0.5f + 0.49f * brightness;   // bright strings decay slower per cycle
     writeIdx_  = 0;
+    // The loop reads back the exact (fractional) period, so every note is
+    // in tune, not just the ones whose period is a whole number of samples.
     period_    = len;
-    delay_     = static_cast<double>(len);
+    exactPeriod_ = std::clamp(period, 2.0, static_cast<double>(cap - 2));
+    delay_     = exactPeriod_;
     silentRun_ = 0;
     active_    = true;
 }
@@ -71,7 +74,7 @@ void KarplusStrong::setPitchRatio(float ratio) noexcept {
     if (period_ == 0) return;
     const double r = std::clamp(static_cast<double>(ratio), 0.25, 4.0);
     const double maxDelay = static_cast<double>(line_.size() - 2);
-    delay_ = std::clamp(static_cast<double>(period_) / r, 2.0, maxDelay);
+    delay_ = std::clamp(exactPeriod_ / r, 2.0, maxDelay);
 }
 
 float KarplusStrong::process() noexcept {

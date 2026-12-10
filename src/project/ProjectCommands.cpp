@@ -17,6 +17,7 @@
 #include "ui/ParamBus.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -87,6 +88,17 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
             ++ci;
         }
     }
+    // The piano roll travels as a MIDI clip (not tied to a track).
+    if (!glue.pianoRoll().empty()) {
+        hem::midi::MidiFile mf;
+        mf.setBpm(p.bpm);
+        for (const auto& n : glue.pianoRoll()) mf.addNote(n);
+        MidiClipEntry mc;
+        mc.name       = "Piano Roll";
+        mc.trackIndex = -1;
+        mc.smfBytes   = mf.buildBytes();
+        p.midiClips.push_back(std::move(mc));
+    }
     return p;
 }
 
@@ -128,6 +140,14 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         fresh.track(c.trackIndex).addClip(std::move(src), pl, c.name);
     }
     glue.timeline().assignTracksFrom(fresh);
+
+    std::vector<hem::midi::Note> roll;
+    for (const auto& mc : p.midiClips) {
+        if (mc.name != "Piano Roll") continue;
+        hem::midi::MidiFile mf;
+        if (mf.parseBytes(mc.smfBytes)) roll = mf.notes();
+    }
+    glue.setPianoRoll(std::move(roll));
 }
 
 // Mono-mix the first audio clip found on track `trackIdx`. Returns an
@@ -194,12 +214,14 @@ std::string runRiffExtract(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     mf.setBpm(bpm);
     for (const auto& n : notes) mf.addNote(n);
     const bool ok = mf.writeToFile(path);
+    // The notes also land in the piano roll, where they play and can be edited.
+    if (!notes.empty()) glue.setPianoRoll(notes);
 
     if (!ok)
         return "[MIDI] Extract: wrote " + std::to_string(notes.size()) +
                " note(s) but FAILED to save " + path;
     return "[MIDI] Extracted " + std::to_string(notes.size()) +
-           " note(s) -> " + path;
+           " note(s) into the piano roll and " + path;
 }
 
 std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
@@ -255,6 +277,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.timeline().clear();
         glue.setBeatPattern(hem::midi::generateCountryTrapPattern());
         glue.resetForge();
+        glue.setPianoRoll({});
         bus.resetToDefaults();
         return "[FILE] New project (removed " + std::to_string(tracks) +
                " track(s), controls back to defaults).";
@@ -319,16 +342,29 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         if (files.empty())
             return "[FILE] Import: no files chosen.";
         auto& tl = glue.timeline();
-        int imported = 0;
+        int imported = 0, midi = 0;
         for (const auto& f : files) {
             const std::filesystem::path fp(f);
-            if (fp.extension() != ".wav") continue;   // MIDI import lands elsewhere
+            std::string ext = fp.extension().string();
+            for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (ext == ".mid" || ext == ".midi") {
+                // A MIDI file goes into the piano roll (Tab 4).
+                hem::midi::MidiFile mf;
+                if (mf.readFromFile(f) && !mf.notes().empty()) {
+                    glue.setPianoRoll(mf.notes());
+                    ++midi;
+                }
+                continue;
+            }
+            if (ext != ".wav") continue;
             const int idx = tl.addTrack(fp.stem().string());
             if (idx < 0) break;
             if (tl.importWav(idx, f, 0)) ++imported;
         }
-        return "[FILE] Imported " + std::to_string(imported) +
-               " WAV(s) of " + std::to_string(files.size()) + " chosen.";
+        std::string msg = "[FILE] Imported " + std::to_string(imported) +
+                          " WAV(s) of " + std::to_string(files.size()) + " chosen.";
+        if (midi > 0) msg += " MIDI -> piano roll.";
+        return msg;
     }
 
     // Extract Audio to MIDI (Riff Lab + Piano Roll buttons).

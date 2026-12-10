@@ -760,6 +760,14 @@ struct KeyRig {
     }
 };
 
+double yinAt(const std::vector<float>& v, double sr, double atSec);
+void setupDefaultPluck(KeyRig& r) {
+    r.setMode(0);
+    r.setKnob(ParamId::Phys_HarmonicDrive, 1.0f);   // a long-ringing string to measure
+    r.setKnob(ParamId::Phys_BodyResonance, 0.0f);
+    r.setKnob(ParamId::Phys_GlideTime, 0.0f);
+}
+
 void gate_Forge_Keyboard() {
     const double sr = 48000.0;
     // A clean 808 sine (no drive, no pitch envelope) so pitch is exact.
@@ -887,6 +895,16 @@ void gate_Forge_PluckKnobs() {
     check(differ(wdLo, wdHi) > 1e-3,
           "Forge Wood Damping: changes the body resonator's Q",
           "rmsdiff=" + fmt(static_cast<float>(differ(wdLo, wdHi))));
+
+    // At the default tension the plucked string plays the key in tune.
+    {
+        KeyRig r; setupDefaultPluck(r);
+        r.key(62, true);
+        const auto v = r.render(static_cast<std::size_t>(sr * 0.3));
+        const double f = yinAt(v, sr, 0.05);
+        check(std::fabs(f - 293.66) < 3.0, "Forge plucked string: D4 at the default tension plays at D4 (293.7 Hz)",
+              fmt(static_cast<float>(f)) + " Hz");
+    }
 
     // String tension: scales the delay line, so the pitch moves.
     const auto tnLo = play([](KeyRig& r){ r.setKnob(ParamId::Phys_StringTension, 0.2f); });

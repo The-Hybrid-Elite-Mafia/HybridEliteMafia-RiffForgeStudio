@@ -32,6 +32,14 @@ public:
     // Build the SMF bytes without writing (useful for tests).
     std::vector<std::uint8_t> buildBytes() const;
 
+    // Read a Standard MIDI File (format 0 or 1, any track count, running
+    // status, any ticks-per-quarter -- rescaled to kTicksPerQuarter). Every
+    // note on every channel is returned; the first tempo found sets bpm().
+    // Returns false (and leaves the notes empty) if the bytes are not a
+    // MIDI file.
+    bool parseBytes(const std::vector<std::uint8_t>& bytes);
+    bool readFromFile(const std::string& path);
+
 private:
     double       bpm_             = 120.0;
     std::int16_t ticksPerQuarter_ = kTicksPerQuarter;

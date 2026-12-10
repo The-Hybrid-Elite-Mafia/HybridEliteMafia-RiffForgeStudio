@@ -73,7 +73,10 @@ void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     v.lastSetHz = 0.0f;
     lastHz_    = v.targetHz;
 
-    const float tension = 0.25f + 1.75f * std::clamp(p_.stringTension, 0.0f, 1.0f);
+    // String tension tunes the string like a real one: tighter = higher.
+    // At the default (0.5) the key plays in tune; the knob's ends are a
+    // half octave either way.
+    const float tension = std::exp2(0.5f - std::clamp(p_.stringTension, 0.0f, 1.0f));
     switch (p_.mode) {
         case 1:
             v.bow.bow(v.targetHz, std::clamp(p_.stringTension, 0.0f, 1.0f), 0.5f, velocity);

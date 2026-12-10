@@ -165,6 +165,10 @@ private:
     std::int64_t           fiddleOffAt_    = -1;   // song position to lift the bow
     // Roll/Flam: one pending repeat hit per beat lane (-1 = none).
     std::array<std::int64_t, 5> rollAt_{-1, -1, -1, -1, -1};
+    // Piano-roll note edges falling inside the current chunk.
+    struct RollEdge { std::int32_t at = 0; bool on = false; std::uint8_t pitch = 0; float vel = 0.0f; };
+    std::array<RollEdge, 256> rollEdges_{};
+    int                       rollEdgeCount_ = 0;
     std::array<float, 5>        rollVel_{};
 
     // Master true-peak limiter (-1 dBTP) in place of a hard clip. After

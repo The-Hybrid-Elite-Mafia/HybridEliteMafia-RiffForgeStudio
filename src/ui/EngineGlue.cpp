@@ -41,6 +41,8 @@ EngineGlue::EngineGlue(double sampleRate)
     slidePerc_.setSampleRate(sampleRate);
     kbSynth_.setSampleRate(sampleRate);
     forgedPlayer_.setSampleRate(sampleRate);
+    rollSynth_.setSampleRate(sampleRate);
+    rollForged_.setSampleRate(sampleRate);
     forge_.setSampleRate(static_cast<int>(sampleRate));
     for (auto& g : laneGain_)  g.store(1.0f, std::memory_order_relaxed);
     for (auto& p : lanePitch_) p.store(1.0f, std::memory_order_relaxed);
@@ -50,6 +52,11 @@ EngineGlue::EngineGlue(double sampleRate)
     masterInserts_.setProcessSetup({sampleRate, 512, false}, err);
     for (auto& ch : channelInserts_)
         ch.setProcessSetup({sampleRate, 512, false}, err);
+}
+
+void EngineGlue::setPianoRoll(std::vector<hem::midi::Note> notes) {
+    roll_.notes() = std::move(notes);
+    rollDirty_ = true;
 }
 
 void EngineGlue::publishBeatPattern() {
@@ -172,9 +179,11 @@ void EngineGlue::applyPendingNotes() noexcept {
         auto p = forgeCell_.pin();
         if (p.get() != forgePin_.get()) {
             forgedPlayer_.setPatch(p.get());
+            rollForged_.setPatch(p.get());
             forgePin_ = std::move(p);
         }
     }
+    rollSynth_.setParams(forgeParams());
     hem::instruments::ForgedSettings fs;
     fs.attack        = fAtk_.load(std::memory_order_relaxed);
     fs.decay         = fDec_.load(std::memory_order_relaxed);
@@ -184,12 +193,14 @@ void EngineGlue::applyPendingNotes() noexcept {
     fs.roundRobin    = fRoundRobin_.load(std::memory_order_relaxed);
     fs.poly          = fPoly_.load(std::memory_order_relaxed);
     forgedPlayer_.setSettings(fs);
+    rollForged_.setSettings(fs);
 
     // Phys_Mode 3 = the keyboard plays the forged instrument. Switching
     // instruments lets go of every note on the one left behind.
     const int route = (physMode_.load(std::memory_order_relaxed) == 3) ? 1 : 0;
     if (route != kbRoute_.load(std::memory_order_relaxed)) {
-        if (route == 1) kbSynth_.allNotesOff(); else forgedPlayer_.allNotesOff();
+        if (route == 1) { kbSynth_.allNotesOff(); rollSynth_.allNotesOff(); }
+        else            { forgedPlayer_.allNotesOff(); rollForged_.allNotesOff(); }
         kbRoute_.store(route, std::memory_order_relaxed);
     }
     hem::dsp::NoteEventQueue::Event e;
@@ -346,6 +357,14 @@ void EngineGlue::syncForge(ParamBus& bus) {
 void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     timeline_.assignTracksFrom(other.timeline_);
     setBeatPattern(other.beatPattern_);
+    roll_.notes() = other.roll_.notes();
+    rollSettings_ = other.rollSettings_;
+    {
+        auto snap = std::make_unique<hem::midi::RollSnapshot>(hem::midi::renderRoll(roll_.notes(), rollSettings_));
+        rollLoopTicks_ = snap->loopTicks;
+        rollCell_.publish(std::move(snap));
+        rollDirty_ = false;
+    }
 
     for (int s = 0; s < kMixerStrips; ++s) {
         const StripParams p = other.strip(s);
@@ -597,6 +616,24 @@ void EngineGlue::sync(ParamBus& bus) {
     }
 
     syncBeat(bus);
+
+    // Piano roll: performance controls; republish when they or the notes change.
+    {
+        hem::midi::RollSettings rs;
+        rs.quantize    = bus.get(ParamId::Piano_Quantize);
+        rs.strum       = bus.get(ParamId::Piano_Strum);
+        rs.humanize    = bus.get(ParamId::Piano_Humanize);
+        rs.swing       = bus.get(ParamId::Piano_Swing);
+        rs.useVelocity = bus.get(ParamId::Piano_Velocity) >= 0.5f;
+        rs.arpeggiate  = bus.get(ParamId::Piano_Arpeggiator) >= 0.5f;
+        if (rollDirty_ || !(rs == rollSettings_)) {
+            rollSettings_ = rs;
+            auto snap = std::make_unique<hem::midi::RollSnapshot>(hem::midi::renderRoll(roll_.notes(), rs));
+            rollLoopTicks_ = snap->loopTicks;
+            rollCell_.publish(std::move(snap));
+            rollDirty_ = false;
+        }
+    }
     syncForge(bus);
     syncKeyboard(bus);
 

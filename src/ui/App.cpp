@@ -5,6 +5,7 @@
 #include "ui/ControlInput.hpp"
 #include "ui/GpuCompositor.hpp"
 #include "ui/HitTest.hpp"
+#include "ui/PianoRollView.hpp"
 #include "ui/Theme.hpp"
 #include "audio/AudioIo.hpp"
 #include "audio/DeviceManager.hpp"
@@ -51,6 +52,8 @@ struct App::Impl {
     std::unique_ptr<hem::audio::DeviceManager>  devices;
     bool                        showDevicePanel = false;
     hem::ui::ControlInput       input{bus};
+    hem::ui::PianoRollEditor    roll;           // Tab 4 note grid
+    bool                        rollDrag = false;
     bool                        prevMouseDown = false;
     bool                        prevRightDown = false;
     double                      scrollNotches = 0.0;   // from the GLFW scroll callback
@@ -236,15 +239,25 @@ int App::run() {
         // Build the current tab's frame.
         const auto t0 = std::chrono::steady_clock::now();
         unsigned int frameTex = impl_->tex;
+        impl_->renderer->buildDrawList(impl_->currentTab, impl_->bus, impl_->ops);
+        if (impl_->currentTab == hem::ui::Tab::BeatPianoRoll) {
+            // The piano-roll grid, its notes and the playhead.
+            const auto& tp = impl_->glue->transport();
+            const double bpm = std::max(30.0, static_cast<double>(impl_->bus.get(hem::ui::ParamId::SessionBpm)));
+            const double tick = static_cast<double>(tp.positionSamples()) /
+                (impl_->glue->sampleRate() * 60.0 / bpm / hem::midi::kTicksPerQuarter);
+            impl_->roll.appendDrawOps(impl_->glue->pianoRoll(), impl_->glue->rollLoopTicks(),
+                                      tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,
+                                      impl_->ops);
+        }
         if (impl_->useGpu) {
             // GPU: the graphics card assembles the picture from art it
             // already holds; only the list of quads is sent.
-            impl_->renderer->buildDrawList(impl_->currentTab, impl_->bus, impl_->ops);
             impl_->gpu.render(impl_->ops);
             frameTex = impl_->gpu.frameTexture();
         } else {
             // CPU: paint all 1920x1080 pixels, then upload ~8 MB.
-            impl_->renderer->paintTab(impl_->currentTab, impl_->bus, impl_->fb);
+            impl_->renderer->execute(impl_->ops, impl_->fb);
             glBindTexture(GL_TEXTURE_2D, impl_->tex);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                          impl_->fb.width(), impl_->fb.height(),
@@ -272,16 +285,26 @@ int App::run() {
         hem::ui::PointerMods mods;
         mods.fine = glfwGetKey(impl_->window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                     glfwGetKey(impl_->window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+        const bool onRoll = impl_->currentTab == hem::ui::Tab::BeatPianoRoll &&
+                            hem::ui::PianoRollEditor::inGrid(cx, cy);
         if (down && !impl_->prevMouseDown) {
-            impl_->input.press(impl_->currentTab, cx, cy, mods);
+            impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
+            if (!impl_->rollDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
         } else if (down) {
-            impl_->input.move(cx, cy, mods);
+            if (impl_->rollDrag) impl_->roll.move(*impl_->glue, cx, cy);
+            else                 impl_->input.move(cx, cy, mods);
         } else if (impl_->prevMouseDown) {
-            impl_->input.release();
+            if (impl_->rollDrag) impl_->roll.release();
+            else                 impl_->input.release();
+            impl_->rollDrag = false;
         }
         // Right-click resets a knob/fader/slider to its default.
         if (rdown && !impl_->prevRightDown)
             impl_->input.resetToDefault(impl_->currentTab, cx, cy);
+        if (impl_->scrollNotches != 0.0 && onRoll) {
+            impl_->roll.wheel(impl_->scrollNotches);
+            impl_->scrollNotches = 0.0;
+        }
         if (impl_->scrollNotches != 0.0) {
             impl_->input.wheel(impl_->currentTab, cx, cy, impl_->scrollNotches, mods);
             impl_->scrollNotches = 0.0;

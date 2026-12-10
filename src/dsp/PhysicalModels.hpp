@@ -44,8 +44,7 @@ public:
 
     // Bend the ringing string: the loop is read `ratio` times faster
     // (2 = an octave up, 0.5 = an octave down, clamped to what the line
-    // holds). Fractional, so slides and vibrato are smooth. At exactly 1
-    // the output is bit-identical to an unbent string. Real-time safe.
+    // holds). Fractional, so slides and vibrato are smooth. Real-time safe.
     void  setPitchRatio(float ratio) noexcept;
 
 private:
@@ -59,6 +58,7 @@ private:
     std::vector<float> seed_{};      // pluck() noise scratch
     std::size_t        writeIdx_     = 0;
     std::size_t        period_       = 0;
+    double             exactPeriod_  = 0.0;
     double             delay_        = 0.0;
     float              damping_      = 0.5f;
     float              fretBuzz_     = 0.0f;

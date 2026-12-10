@@ -140,6 +140,23 @@ public:
     // Audio thread: pin the published beat pattern for one block.
     BeatPin beatSnapshot() const noexcept { return beatCell_.pin(); }
 
+    // ---- Piano roll (Tab 4) ------------------------------------------------
+    // The notes (UI thread). Change them only through setPianoRoll() or
+    // editPianoRoll() + pianoRollChanged(), which publish for playback.
+    const std::vector<hem::midi::Note>& pianoRoll() const noexcept { return roll_.notes(); }
+    std::vector<hem::midi::Note>&       editPianoRoll() noexcept { return roll_.notes(); }
+    void pianoRollChanged() noexcept { rollDirty_ = true; }
+    void setPianoRoll(std::vector<hem::midi::Note> notes);
+    // What playback plays (performance controls applied). Audio thread.
+    SnapshotCell<hem::midi::RollSnapshot>::Pin rollSnapshot() const noexcept { return rollCell_.pin(); }
+    // UI thread: the snapshot last published (for drawing the loop length).
+    std::int32_t rollLoopTicks() const noexcept { return rollLoopTicks_; }
+    // The roll's own instrument voices (the Instrument Forge sound, apart
+    // from the live keys so neither steals the other's notes). Audio thread.
+    hem::dsp::KeyboardSynth&        rollSynth()  noexcept { return rollSynth_; }
+    hem::instruments::ForgedPlayer& rollForged() noexcept { return rollForged_; }
+    bool rollUsesForged() const noexcept { return kbRoute_.load(std::memory_order_relaxed) == 1; }
+
     // Beat Forge settings the audio thread reads once per block.
     struct BeatControls {
         std::array<float, kBeatLanes> laneGain{};      // row volume, 1.0 = default level
@@ -224,6 +241,13 @@ private:
     std::atomic<int>             patternLength_{32};
     std::atomic<float>           stepScale_{1.0f};
     hem::Timeline                timeline_;
+    hem::midi::PianoRoll                    roll_;
+    hem::midi::RollSettings                 rollSettings_{};
+    bool                                    rollDirty_ = true;
+    std::int32_t                            rollLoopTicks_ = 3840;
+    SnapshotCell<hem::midi::RollSnapshot>   rollCell_;
+    hem::dsp::KeyboardSynth                 rollSynth_;
+    hem::instruments::ForgedPlayer          rollForged_;
     hem::RiffLab                 riffLab_;
     std::string                  status_;
 

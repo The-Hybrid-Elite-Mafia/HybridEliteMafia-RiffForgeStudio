@@ -91,4 +91,40 @@ private:
     std::vector<Note> notes_{};
 };
 
+// ---- Piano roll playback ---------------------------------------------------
+
+// What the playback engine plays: every note as on/off times in ticks
+// within the loop (480 ticks per quarter), after the roll's performance
+// controls have been applied.
+struct RollEvent {
+    double       onTick  = 0.0;
+    double       offTick = 0.0;    // may pass loopTicks: wraps to the loop start
+    std::uint8_t pitch   = 60;
+    float        velocity = 0.8f;  // 0..1
+};
+
+struct RollSnapshot {
+    std::vector<RollEvent> events;            // sorted by onTick
+    std::int32_t           loopTicks = 3840;  // whole bars, 2 to 8
+};
+
+// The piano roll's performance controls. None of them edits the notes:
+// they shape how the notes are played (non-destructive).
+struct RollSettings {
+    float quantize    = 1.0f;   // pull note starts to the 1/16 grid (0..1)
+    float strum       = 0.0f;   // spread chord notes low-to-high (0..1 = up to 1/10 beat apart)
+    float humanize    = 0.0f;   // timing (up to +-1/20 beat) and velocity (up to +-20) wobble
+    float swing       = 0.5f;   // 0.5 straight .. 0.75 full swing on the off-beat 1/16s
+    bool  useVelocity = true;   // off = every note at full velocity
+    bool  arpeggiate  = false;  // chords play as rising 1/16 arpeggios
+    bool operator==(const RollSettings&) const = default;
+};
+
+RollSnapshot renderRoll(const std::vector<Note>& notes, const RollSettings& s);
+
+// A 2-bar D-minor banjo riff in the HEM country-trap style, ending on a
+// D-minor chord (so strum/arp have something to work on). The roll starts
+// empty; tests and the harness use this as known content.
+std::vector<Note> defaultHemRiff();
+
 } // namespace hem::midi

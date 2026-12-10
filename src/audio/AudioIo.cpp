@@ -262,6 +262,8 @@ void AudioIo::stopVoices() noexcept {
     glue_.bowed().stop();
     glue_.hiHat().stop();
     glue_.slidePerc().stop();
+    glue_.rollSynth().allNotesOff();
+    glue_.rollForged().allNotesOff();
     clickRemain_ = 0;
 }
 
@@ -451,6 +453,54 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     };
     const int patLen = std::clamp(beatCtl.patternLength, 1, 32);
 
+    // Piano roll: which note-ons/offs fall in this chunk, at which frame.
+    // The roll loops over its own length, locked to the song position.
+    rollEdgeCount_ = 0;
+    const bool rollForged = glue_.rollUsesForged();
+    if (rolling) {
+        const auto rp = glue_.rollSnapshot();
+        const auto& rs = *rp;
+        if (!rs.events.empty() && rs.loopTicks > 0) {
+            const double spt  = sr_ * 60.0 / static_cast<double>(bpm) / static_cast<double>(hem::midi::kTicksPerQuarter);
+            const double L    = static_cast<double>(rs.loopTicks);
+            const double t0   = std::fmod(static_cast<double>(renderPos_) / spt, L);
+            const double span = static_cast<double>(n) / spt;
+            auto push = [&](double tick, double a, double base, bool on, const hem::midi::RollEvent& ev) {
+                if (rollEdgeCount_ >= static_cast<int>(rollEdges_.size())) return;
+                auto at = static_cast<std::int32_t>(base + (tick - a) * spt);
+                at = std::clamp<std::int32_t>(at, 0, static_cast<std::int32_t>(n) - 1);
+                rollEdges_[static_cast<std::size_t>(rollEdgeCount_++)] = {at, on, ev.pitch, ev.velocity};
+            };
+            auto scan = [&](double a, double b, double base) {
+                for (const auto& ev : rs.events) {
+                    if (ev.onTick >= a && ev.onTick < b) push(ev.onTick, a, base, true, ev);
+                    const double off = std::fmod(ev.offTick, L);
+                    if (off >= a && off < b) push(off, a, base, false, ev);
+                }
+            };
+            if (t0 + span <= L) {
+                scan(t0, t0 + span, 0.0);
+            } else {
+                scan(t0, L, 0.0);
+                scan(0.0, t0 + span - L, (L - t0) * spt);
+            }
+            // In frame order; at the same frame a note-off goes first.
+            for (int a = 1; a < rollEdgeCount_; ++a) {
+                const RollEdge e = rollEdges_[static_cast<std::size_t>(a)];
+                int b = a - 1;
+                while (b >= 0 && (rollEdges_[static_cast<std::size_t>(b)].at > e.at ||
+                                  (rollEdges_[static_cast<std::size_t>(b)].at == e.at &&
+                                   rollEdges_[static_cast<std::size_t>(b)].on && !e.on))) {
+                    rollEdges_[static_cast<std::size_t>(b + 1)] = rollEdges_[static_cast<std::size_t>(b)];
+                    --b;
+                }
+                rollEdges_[static_cast<std::size_t>(b + 1)] = e;
+            }
+        }
+    }
+    const bool rollActive = rollEdgeCount_ > 0 || glue_.rollSynth().anyActive() || glue_.rollForged().anyActive();
+    int rollNext = 0;
+
     for (std::size_t i = 0; i < n; ++i) {
         if (rolling) {
             fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep_);
@@ -503,6 +553,17 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
             fadeGain_ = std::max(0.0f, fadeGain_ - fadeStep_);
         }
 
+        // Piano-roll note edges due at this frame.
+        while (rollNext < rollEdgeCount_ &&
+               rollEdges_[static_cast<std::size_t>(rollNext)].at <= static_cast<std::int32_t>(i)) {
+            const RollEdge& e = rollEdges_[static_cast<std::size_t>(rollNext++)];
+            if (rollForged) {
+                if (e.on) glue_.rollForged().noteOn(e.pitch, e.vel); else glue_.rollForged().noteOff(e.pitch);
+            } else {
+                if (e.on) glue_.rollSynth().noteOn(e.pitch, e.vel); else glue_.rollSynth().noteOff(e.pitch);
+            }
+        }
+
         float mono = 0.0f;
         mono += glue_.sub808().process();
         mono += glue_.karplus().process();
@@ -510,6 +571,9 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         mono += 0.35f * glue_.hiHat().process();
         mono += 0.6f  * glue_.slidePerc().process();
         mono *= 0.33f;
+        // The piano roll plays the Instrument Forge sound on the beat bus.
+        if (rollActive)
+            mono += 0.6f * (glue_.rollSynth().process() + glue_.rollForged().process());
 
         // Metronome click.
         float click = 0.0f;
