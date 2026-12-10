@@ -156,7 +156,7 @@ ParamSpec paramSpec(ParamId p) noexcept {
         case ParamId::Phys_SubSaturation:     return continuous(0.0f, 1.0f, 0.0f);
         case ParamId::Phys_GlideTime:         return continuous(0.0f, 1.0f, 0.05f);
         case ParamId::Phys_WoodDamping:       return continuous(0.0f, 1.0f, 0.5f);
-        case ParamId::Phys_Mode:              return radio(0.0f, 2.0f, 0.0f);
+        case ParamId::Phys_Mode:              return radio(0.0f, 3.0f, 0.0f);   // 3 = 1-Note Forger instrument
         case ParamId::Keyboard_OctaveMinus:
         case ParamId::Keyboard_OctavePlus:    return trigger();
         case ParamId::Keyboard_Pitch:         return spring(-1.0f, 1.0f, 0.0f);

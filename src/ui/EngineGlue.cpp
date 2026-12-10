@@ -40,6 +40,8 @@ EngineGlue::EngineGlue(double sampleRate)
     hiHat_.setSampleRate(sampleRate);
     slidePerc_.setSampleRate(sampleRate);
     kbSynth_.setSampleRate(sampleRate);
+    forgedPlayer_.setSampleRate(sampleRate);
+    forge_.setSampleRate(static_cast<int>(sampleRate));
     for (auto& g : laneGain_)  g.store(1.0f, std::memory_order_relaxed);
     for (auto& p : lanePitch_) p.store(1.0f, std::memory_order_relaxed);
     setBeatPattern(hem::midi::generateCountryTrapPattern());
@@ -163,11 +165,182 @@ hem::dsp::ForgeParams EngineGlue::forgeParams() const noexcept {
 
 void EngineGlue::applyPendingNotes() noexcept {
     kbSynth_.setParams(forgeParams());
+
+    // Forged instrument: hold a pin on the published patch for as long as
+    // voices may read it; a new patch stops the old voices first.
+    {
+        auto p = forgeCell_.pin();
+        if (p.get() != forgePin_.get()) {
+            forgedPlayer_.setPatch(p.get());
+            forgePin_ = std::move(p);
+        }
+    }
+    hem::instruments::ForgedSettings fs;
+    fs.attack        = fAtk_.load(std::memory_order_relaxed);
+    fs.decay         = fDec_.load(std::memory_order_relaxed);
+    fs.sustain       = fSus_.load(std::memory_order_relaxed);
+    fs.release       = fRel_.load(std::memory_order_relaxed);
+    fs.velocityTrack = fVelTrack_.load(std::memory_order_relaxed);
+    fs.roundRobin    = fRoundRobin_.load(std::memory_order_relaxed);
+    fs.poly          = fPoly_.load(std::memory_order_relaxed);
+    forgedPlayer_.setSettings(fs);
+
+    // Phys_Mode 3 = the keyboard plays the forged instrument. Switching
+    // instruments lets go of every note on the one left behind.
+    const int route = (physMode_.load(std::memory_order_relaxed) == 3) ? 1 : 0;
+    if (route != kbRoute_.load(std::memory_order_relaxed)) {
+        if (route == 1) kbSynth_.allNotesOff(); else forgedPlayer_.allNotesOff();
+        kbRoute_.store(route, std::memory_order_relaxed);
+    }
     hem::dsp::NoteEventQueue::Event e;
     while (noteQ_.pop(e)) {
-        if (e.on) kbSynth_.noteOn(e.note, e.velocity);
-        else      kbSynth_.noteOff(e.note);
+        if (route == 1) {
+            if (e.on) forgedPlayer_.noteOn(e.note, e.velocity);
+            else      forgedPlayer_.noteOff(e.note);
+        } else {
+            if (e.on) kbSynth_.noteOn(e.note, e.velocity);
+            else      kbSynth_.noteOff(e.note);
+        }
     }
+}
+
+void EngineGlue::pushForgeInput(const float* in, std::size_t frames, int channels) noexcept {
+    if (!in || frames == 0 || !forgeListening_.load(std::memory_order_relaxed)) return;
+    const int ch = std::max(1, channels);
+    float mono[256];
+    std::size_t done = 0;
+    while (done < frames) {
+        const std::size_t n = std::min<std::size_t>(256, frames - done);
+        for (std::size_t i = 0; i < n; ++i) {
+            float acc = 0.0f;
+            for (int c = 0; c < ch; ++c) acc += in[(done + i) * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c)];
+            mono[i] = acc / static_cast<float>(ch);
+        }
+        forgeRing_.push(mono, n);
+        done += n;
+    }
+}
+
+std::vector<float> EngineGlue::trackOneMono() const {
+    if (timeline_.numTracks() == 0) return {};
+    for (const auto& cot : timeline_.track(0).clips()) {
+        const auto& src = cot.source;
+        if (!src || src->frames() == 0 || src->channels.empty()) continue;
+        // What the clip plays: its trimmed region of the source.
+        const auto& pl = cot.clip.placement();
+        const std::int64_t off = std::clamp<std::int64_t>(pl.sourceOffsetSamples, 0, src->frames());
+        const std::int64_t len = std::clamp<std::int64_t>(pl.lengthSamples > 0 ? pl.lengthSamples : src->frames(),
+                                                          0, src->frames() - off);
+        std::vector<float> mono(static_cast<std::size_t>(len), 0.0f);
+        const int ch = std::max(1, src->numChannels);
+        for (int c = 0; c < ch && c < static_cast<int>(src->channels.size()); ++c) {
+            const auto& d = src->channels[static_cast<std::size_t>(c)];
+            for (std::int64_t i = 0; i < len; ++i)
+                mono[static_cast<std::size_t>(i)] += d[static_cast<std::size_t>(off + i)];
+        }
+        const float inv = 1.0f / static_cast<float>(ch);
+        for (auto& v : mono) v *= inv;
+        return mono;
+    }
+    return {};
+}
+
+hem::instruments::ForgeBench::BuildSettings EngineGlue::forgeBuildSettings(const ParamBus& bus) const {
+    hem::instruments::ForgeBench::BuildSettings b;
+    b.autoTrim      = bus.get(ParamId::OneNote_AutoTrim) >= 0.5f;
+    b.loopCrossfade = bus.get(ParamId::OneNote_LoopCrossfade) >= 0.5f;
+    b.formantShift  = std::clamp(bus.get(ParamId::OneNote_FormantShift), -12.0f, 12.0f);
+    return b;
+}
+
+void EngineGlue::settleForge(const ParamBus& bus) {
+    forge_.settle(forgeBuildSettings(bus), forgeCell_);
+}
+
+void EngineGlue::resetForge() {
+    forge_.clear();
+    forgeListening_.store(false, std::memory_order_relaxed);
+    forgeCell_.publish(std::make_unique<const hem::instruments::ForgedPatch>());
+}
+
+void EngineGlue::syncForge(ParamBus& bus) {
+    auto useForge = [&] {
+        bus.set(ParamId::Phys_Mode, 3.0f);
+        physMode_.store(3, std::memory_order_relaxed);
+    };
+    // Layer buttons: load what track 1 plays into that slot.
+    const ParamId layerBtn[4] = {ParamId::OneNote_Layer1, ParamId::OneNote_Layer2,
+                                 ParamId::OneNote_Layer3, ParamId::OneNote_Layer4};
+    for (int i = 0; i < 4; ++i) {
+        if (!bus.consume(layerBtn[i])) continue;
+        auto mono = trackOneMono();
+        if (mono.empty()) {
+            status_ = "[FORGE] Layer " + std::to_string(i + 1) + ": no audio on track 1 to load.";
+            continue;
+        }
+        const double secs = static_cast<double>(mono.size()) / sr_;
+        forge_.setLayer(i, std::move(mono));
+        useForge();
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "[FORGE] Layer %d loaded from track 1 (%.1f s). Building...", i + 1, secs);
+        status_ = buf;
+    }
+
+    // REC INPUT: listen for one note played into the sound card.
+    const bool rec = bus.get(ParamId::OneNote_RecordInput) >= 0.5f;
+    if (rec && !prevRecInput_) {
+        float junk[512];
+        while (forgeRing_.pop(junk, 512) > 0) {}
+        forge_.startCapture();
+        forgeListening_.store(true, std::memory_order_relaxed);
+        status_ = "[FORGE] Listening: play ONE note into your sound card.";
+    }
+    std::vector<float> note;
+    bool gotNote = false;
+    if (rec) {
+        gotNote = forge_.pump(forgeRing_, note);
+    } else if (prevRecInput_) {
+        forge_.pump(forgeRing_, note);           // collect the tail
+        gotNote = forge_.finishCapture(note);
+        if (!gotNote) status_ = "[FORGE] REC stopped: no note was heard.";
+    }
+    if (gotNote) {
+        const int slot = forge_.nextSlot();
+        const double secs = static_cast<double>(note.size()) / sr_;
+        forge_.setLayer(slot, std::move(note));
+        forgeListening_.store(false, std::memory_order_relaxed);
+        bus.set(ParamId::OneNote_RecordInput, 0.0f);   // the button lets go by itself
+        useForge();
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "[FORGE] Captured a %.1f s note into layer %d. Building...", secs, slot + 1);
+        status_ = buf;
+    }
+    if (!(bus.get(ParamId::OneNote_RecordInput) >= 0.5f))
+        forgeListening_.store(false, std::memory_order_relaxed);
+    prevRecInput_ = bus.get(ParamId::OneNote_RecordInput) >= 0.5f;
+
+    // Playing knobs (live) -> atomics for the audio thread.
+    const float k[8] = {bus.get(ParamId::OneNote_Attack), bus.get(ParamId::OneNote_Decay),
+                        bus.get(ParamId::OneNote_Sustain), bus.get(ParamId::OneNote_Release),
+                        bus.get(ParamId::OneNote_FormantShift), bus.get(ParamId::OneNote_VelocityTrack),
+                        bus.get(ParamId::OneNote_RoundRobin), bus.get(ParamId::OneNote_MonoPoly)};
+    fAtk_.store(std::clamp(k[0], 0.0f, 2.0f), std::memory_order_relaxed);
+    fDec_.store(std::clamp(k[1], 0.0f, 2.0f), std::memory_order_relaxed);
+    fSus_.store(std::clamp(k[2], 0.0f, 1.0f), std::memory_order_relaxed);
+    fRel_.store(std::clamp(k[3], 0.0f, 4.0f), std::memory_order_relaxed);
+    fVelTrack_.store(std::clamp(k[5], 0.0f, 1.0f), std::memory_order_relaxed);
+    fRoundRobin_.store(std::clamp(static_cast<int>(std::lround(k[6])), 1, 4), std::memory_order_relaxed);
+    fPoly_.store(k[7] >= 0.5f, std::memory_order_relaxed);
+    // Moving a forger knob while an instrument is loaded puts it on the keys.
+    if (forgeKnobShadowSet_ && forge_.layerCount() > 0) {
+        for (std::size_t i = 0; i < 8; ++i)
+            if (k[i] != forgeKnobShadow_[i]) { useForge(); break; }
+    }
+    for (std::size_t i = 0; i < 8; ++i) forgeKnobShadow_[i] = k[i];
+    forgeKnobShadowSet_ = true;
+
+    if (std::string st = forge_.update(forgeBuildSettings(bus), forgeCell_); !st.empty())
+        status_ = std::move(st);
 }
 
 void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
@@ -424,6 +597,7 @@ void EngineGlue::sync(ParamBus& bus) {
     }
 
     syncBeat(bus);
+    syncForge(bus);
     syncKeyboard(bus);
 
     if (std::string s = riffLab_.update(timeline_, riffParams(bus),

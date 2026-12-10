@@ -206,25 +206,39 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                            const std::string& projectDir) {
     if (!bus.consume(hem::ui::ParamId::OneNote_ForgeExportSfz)) return {};
 
-    const std::vector<float> mono = firstClipMono(glue, 0);
-    if (mono.empty())
-        return "[FORGE] Export: no audio clip on track 1 to forge from.";
+    // The loaded forger layers (stacked: all play together), or track 1's
+    // clip when no layer is loaded.
+    std::vector<hem::instruments::ForgedLayerInput> layers;
+    auto& bench = glue.forgeBench();
+    for (int i = 0; i < hem::instruments::ForgeBench::kSlots; ++i) {
+        if (!bench.hasLayer(i)) continue;
+        hem::instruments::ForgedLayerInput layer;
+        layer.name        = "hem_forge_layer" + std::to_string(i + 1);
+        layer.monoSamples = bench.rawLayer(i);
+        layer.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
+        layers.push_back(std::move(layer));
+    }
+    if (layers.empty()) {
+        const std::vector<float> mono = firstClipMono(glue, 0);
+        if (mono.empty())
+            return "[FORGE] Export: load a layer (or put audio on track 1) first.";
+        hem::instruments::ForgedLayerInput layer;
+        layer.name        = "hem_forge";
+        layer.monoSamples = mono;
+        layer.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
+        layers.push_back(std::move(layer));
+    }
 
     std::error_code ec;
     const std::string outDir = projectDir + "/" + timestampedName("forged_pack", "");
     std::filesystem::create_directories(outDir, ec);
 
-    hem::instruments::ForgedLayerInput layer;
-    layer.name        = "hem_forge";
-    layer.monoSamples = mono;
-    layer.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
-
     hem::instruments::OneNoteForger forger;
-    const auto res = forger.forge({layer}, outDir, "HEM_Forged_Instrument");
+    const auto res = forger.forge(layers, outDir, "HEM_Forged_Instrument");
     if (!res.ok)
-        return "[FORGE] Export FAILED (could not forge the clip).";
+        return "[FORGE] Export FAILED (no clear pitch found in a layer).";
     return "[FORGE] Forged " + std::to_string(res.regions.size()) +
-           " region(s), root " + std::to_string(res.detectedMidi) +
+           " layer(s), root " + std::to_string(res.detectedMidi) +
            " (" + std::to_string(static_cast<int>(res.detectedHz)) + " Hz) -> " + outDir;
 }
 
@@ -240,6 +254,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.transport().setPositionSamples(0);
         glue.timeline().clear();
         glue.setBeatPattern(hem::midi::generateCountryTrapPattern());
+        glue.resetForge();
         bus.resetToDefaults();
         return "[FILE] New project (removed " + std::to_string(tracks) +
                " track(s), controls back to defaults).";

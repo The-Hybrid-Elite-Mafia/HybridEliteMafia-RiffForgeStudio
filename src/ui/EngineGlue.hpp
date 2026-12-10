@@ -9,6 +9,9 @@
 #include "midi/PatternForge.hpp"
 #include "instruments/OneNoteForger.hpp"
 #include "instruments/Sampler.hpp"
+#include "instruments/ForgeBench.hpp"
+#include "instruments/ForgedPlayer.hpp"
+#include "core/RingBuffer.hpp"
 #include "dsp/PhysicalModels.hpp"
 #include "dsp/KeyboardSynth.hpp"
 #include "ai/AceStepTags.hpp"
@@ -69,6 +72,20 @@ public:
     // sync(); the audio thread calls applyPendingNotes() once per block to
     // drain them and refresh the knob values, then process() per sample.
     hem::dsp::KeyboardSynth&     keyboardSynth()   noexcept { return kbSynth_; }
+    // 1-Note Forger instrument. Phys_Mode 3 (set when a forger layer is
+    // loaded or a forger knob is moved; any physical-model mode button
+    // switches back) routes the keyboard here instead of kbSynth_.
+    hem::instruments::ForgedPlayer& forgedPlayer() noexcept { return forgedPlayer_; }
+    hem::instruments::ForgeBench&   forgeBench()   noexcept { return forge_; }
+    // Wait for a running forger rebuild and publish it (tests / tools).
+    void settleForge(const ParamBus& bus);
+    // Forget the forged instrument (NEW project).
+    void resetForge();
+    // Audio thread: feed the sound-card input to the forger's REC INPUT
+    // (only while it is listening). Allocation-free.
+    void pushForgeInput(const float* interleaved, std::size_t frames, int channels) noexcept;
+    // Mono mix of track 1's first clip (what it plays), or empty.
+    std::vector<float> trackOneMono() const;
     void applyPendingNotes() noexcept;
     hem::dsp::ForgeParams forgeParams() const noexcept;
     hem::ai::TagSet&             aceTags()         noexcept { return aceTags_; }
@@ -169,6 +186,8 @@ private:
     void publishBeatPattern();
     void syncKeyboard(ParamBus& bus);
     void syncBeat(ParamBus& bus);
+    void syncForge(ParamBus& bus);
+    hem::instruments::ForgeBench::BuildSettings forgeBuildSettings(const ParamBus& bus) const;
     void writePatternToBus(ParamBus& bus);
 
     double                       sr_;
@@ -250,6 +269,22 @@ private:
     // octaveShift_ are UI-thread state used by sync() to find those edges.
     hem::dsp::KeyboardSynth   kbSynth_;
     hem::dsp::NoteEventQueue  noteQ_;
+
+    // 1-Note Forger. forge_ is UI-thread; forgeCell_ publishes the built
+    // instrument; forgedPlayer_ and forgePin_ belong to the audio thread.
+    hem::instruments::ForgeBench                        forge_;
+    SnapshotCell<hem::instruments::ForgedPatch>         forgeCell_;
+    hem::instruments::ForgedPlayer                      forgedPlayer_;
+    SnapshotCell<hem::instruments::ForgedPatch>::Pin    forgePin_;
+    hem::FloatRingBuffer                                forgeRing_{1u << 19};
+    std::atomic<bool>                                   forgeListening_{false};
+    std::atomic<float> fAtk_{0.02f}, fDec_{0.10f}, fSus_{0.8f}, fRel_{0.25f}, fVelTrack_{0.5f};
+    std::atomic<int>   fRoundRobin_{1};
+    std::atomic<bool>  fPoly_{true};
+    std::atomic<int>   kbRoute_{0};          // audio thread's last route (0 synth, 1 forged)
+    std::array<float, 8> forgeKnobShadow_{};
+    bool                 forgeKnobShadowSet_ = false;
+    bool                 prevRecInput_ = false;
     std::array<bool, 128>     kbHeld_{};
     int                       octaveShift_ = 0;
 

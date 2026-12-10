@@ -320,13 +320,15 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     // the knob values. Done before the idle check so a note played while
     // the transport is stopped still sounds.
     glue_.applyPendingNotes();
-    const bool kbActive = glue_.keyboardSynth().anyActive();
+    const bool kbActive = glue_.keyboardSynth().anyActive() || glue_.forgedPlayer().anyActive();
 
     if (mode_ == Mode::Live) {
         const bool recording = (state == hem::Transport::State::Recording);
         capture_.setArmed(recording && bus_.firstArmedTrack() >= 0);
-        if (inInterleaved)
+        if (inInterleaved) {
             capture_.pushInput(inInterleaved, n, inputChannels_, renderPos_);
+            glue_.pushForgeInput(inInterleaved, n, inputChannels_);
+        }
     }
 
     // Stopped or paused and the fade-out has finished: silence, no DSP --
@@ -535,7 +537,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         // Instrument Forge keyboard: centre, through master gain/polarity,
         // but NOT through the beat's play/stop fade -- a live note you press
         // should sound whether or not the transport is rolling.
-        const float kb = glue_.keyboardSynth().process() * mg;
+        const float kb = (glue_.keyboardSynth().process() + glue_.forgedPlayer().process()) * mg;
         // Master-bus mix (pre-inserts, pre-limiter) into the chain scratch.
         chL_[i] = (mid + side) * fadeGain_ + kb;
         chR_[i] = (mid - side) * fadeGain_ + kb;
