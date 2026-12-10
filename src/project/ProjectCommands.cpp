@@ -11,6 +11,7 @@
 #include "project/FileDialogs.hpp"
 #include "project/BounceEngine.hpp"
 #include "project/HemProject.hpp"
+#include "project/PluginSlots.hpp"
 #include "project/WavIo.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
@@ -20,6 +21,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <memory>
@@ -264,6 +266,24 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
            " (" + std::to_string(static_cast<int>(res.detectedHz)) + " Hz) -> " + outDir;
 }
 
+std::string commitLiveTake(hem::ui::EngineGlue& glue, const hem::ui::ParamBus& bus,
+                           hem::audio::CaptureBuffer& capture) {
+    auto& tl = glue.timeline();
+    const auto now = glue.transport().state();
+    int target = bus.firstArmedTrack();
+    if (now != hem::Transport::State::Recording && target >= 0) {
+        // The take goes on the armed channel's own track.
+        while (tl.numTracks() <= target && tl.numTracks() < hem::Timeline::kMaxTracks)
+            tl.addTrack("REC " + std::to_string(tl.numTracks() + 1));
+    }
+    const std::int64_t n = capture.onTransportEdge(now, tl, target);
+    if (n <= 0) return {};
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "[REC] Take of %.2f s committed to track %d.",
+                  static_cast<double>(n) / tl.sampleRate(), target + 1);
+    return buf;
+}
+
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                                  hem::ui::ParamBus&   bus,
                                  const std::string&   projectDir) {
@@ -278,6 +298,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.setBeatPattern(hem::midi::generateCountryTrapPattern());
         glue.resetForge();
         glue.setPianoRoll({});
+        clearPluginSlots(glue);
         bus.resetToDefaults();
         return "[FILE] New project (removed " + std::to_string(tracks) +
                " track(s), controls back to defaults).";
@@ -294,7 +315,8 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         const std::string parent = pp.has_parent_path() ? pp.parent_path().string() : projectDir;
         const std::string clipsAbs = parent + "/" + base + "_clips";
         std::filesystem::create_directories(clipsAbs, ec);
-        const auto p = snapshotFromGlue(glue, bus, clipsAbs, base + "_clips");
+        auto p = snapshotFromGlue(glue, bus, clipsAbs, base + "_clips");
+        collectPluginSlots(glue, p);
         if (p.writeToFile(path))
             return "[FILE] Saved " + path +
                    " (" + std::to_string(p.audioClips.size()) + " clips)";
@@ -313,9 +335,11 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         if (!ok) return "[FILE] Open FAILED: " + pick.string();
         bus.set(hem::ui::ParamId::SessionBpm, static_cast<float>(p.bpm));
         restoreClipsIntoGlue(p, glue, pick.parent_path().string());
+        const std::string plugs = restorePluginSlots(glue, p);
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
-               std::to_string(p.audioClips.size()) + " clips)";
+               std::to_string(p.audioClips.size()) + " clips" +
+               (plugs.empty() ? std::string() : ", " + plugs) + ")";
     }
 
     if (bus.consume(hem::ui::ParamId::FileBounceMaster)) {
@@ -365,6 +389,17 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                           " WAV(s) of " + std::to_string(files.size()) + " chosen.";
         if (midi > 0) msg += " MIDI -> piano roll.";
         return msg;
+    }
+
+    // Track Inspector VST3 slots. The app window takes these first and shows
+    // its plugin list; without a window (tests, CI) an empty slot loads the
+    // first effect found under $HEM_VST3_PICK.
+    if (const SlotClick c = takeSlotClick(glue, bus); c.channel >= 0) {
+        if (!c.wantsPicker) return c.status;
+        if (const auto pick = headlessPick())
+            return loadPluginIntoSlot(glue, c.channel, c.slot, pick->modulePath, pick->classUid);
+        return "[VST3] Track " + std::to_string(c.channel + 1) + " slot " + std::to_string(c.slot + 1) +
+               ": no plugin chosen.";
     }
 
     // Extract Audio to MIDI (Riff Lab + Piano Roll buttons).

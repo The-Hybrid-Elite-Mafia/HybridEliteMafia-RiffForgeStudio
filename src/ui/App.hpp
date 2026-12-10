@@ -40,6 +40,7 @@ public:
 
 private:
     void drawDevicePanel();   // the Audio Device picker window
+    void drawPluginPicker();  // the VST3 plugin list for a Track Inspector slot
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

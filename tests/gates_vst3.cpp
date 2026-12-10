@@ -12,6 +12,8 @@
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
 #include "midi/PatternForge.hpp"
+#include "project/PluginSlots.hpp"
+#include "project/ProjectCommands.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1266,6 +1268,73 @@ void gate_PerChannelInsertInEngine(const ScanReport& scan) {
 
 } // namespace
 
+// The Track Inspector slot buttons, end to end: click an empty slot, a
+// plugin is chosen (headless: $HEM_VST3_PICK), it processes that track,
+// SAVE + OPEN brings it back with its settings, emptying the slot removes it.
+void gate_TrackSlotButtons(const ScanReport& scan) {
+    const PluginDescription* gain = scan.findByName(fx::kGainName);
+    if (!gain) { check(false, "VST3 slot buttons: gain fixture missing"); return; }
+#ifdef _WIN32
+    _putenv_s("HEM_VST3_PICK", gain->modulePath.string().c_str());
+#else
+    setenv("HEM_VST3_PICK", gain->modulePath.string().c_str(), 1);
+#endif
+    const std::string dir = (workDir() / "slot_project").string();
+    std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
+
+    hem::ui::ParamBus bus;
+    auto glue = std::make_unique<hem::ui::EngineGlue>(static_cast<double>(kSr));
+    { auto e = glue->editBeatPattern(); for (int l = 0; l < hem::midi::kDrumLanes; ++l)
+        for (auto& st : e->row(static_cast<hem::midi::DrumLane>(l)).steps) st.on = false; }
+    auto src = std::make_shared<hem::SourceBuffer>();
+    src->sampleRate = kSr; src->numChannels = 1;
+    src->channels.assign(1, std::vector<float>(static_cast<std::size_t>(kSr), 0.0f));
+    for (int i = 0; i < kSr; ++i)
+        src->channels[0][static_cast<std::size_t>(i)] = static_cast<float>(0.3 * std::sin(2.0 * 3.14159265358979 * 220.0 * i / kSr));
+    hem::ClipPlacement pl; pl.lengthSamples = kSr;
+    glue->timeline().addClipToTrack(glue->timeline().addTrack("S"), src, pl);
+    auto peak = [&]() {
+        hem::audio::AudioIo io(kSr, 512, *glue, bus);
+        glue->transport().setState(hem::Transport::State::Stopped);
+        glue->transport().setPositionSamples(0);
+        bus.fire(hem::ui::ParamId::TransportPlay);
+        glue->sync(bus);
+        std::vector<float> out(static_cast<std::size_t>(kSr) * 2);
+        io.process(nullptr, out.data(), kSr);
+        float p = 0.0f;
+        for (std::size_t i = 2 * 5000; i < out.size(); ++i) p = std::max(p, std::fabs(out[i]));
+        bus.fire(hem::ui::ParamId::TransportStop); glue->sync(bus);
+        return p;
+    };
+    const float dry = peak();
+    bus.fire(hem::ui::ParamId::Track_Vst3Slot2);                 // track 1, slot 2
+    const std::string st = hem::project::dispatchFileCommands(*glue, bus, dir);
+    const bool inSlot = glue->channelInserts(0).plugin(1) != nullptr;
+    const float wet = peak();
+    check(inSlot && std::fabs(wet / dry - 0.5f) < 0.02f,
+          "VST3 slot button: clicking an empty slot loads a plugin that processes that track", st);
+
+    bus.fire(hem::ui::ParamId::FileSave);
+    hem::project::dispatchFileCommands(*glue, bus, dir);
+    hem::project::clearPluginSlots(*glue);
+    const float cleared = peak();
+    bus.fire(hem::ui::ParamId::FileOpen);
+    const std::string opened = hem::project::dispatchFileCommands(*glue, bus, dir);
+    const bool back = glue->channelInserts(0).plugin(1) != nullptr;
+    const float reopened = peak();
+    check(std::fabs(cleared / dry - 1.0f) < 0.02f && back && std::fabs(reopened / dry - 0.5f) < 0.02f,
+          "VST3 slots: SAVE + OPEN puts the plugin back in the same track and slot", opened);
+
+    const std::string rm = hem::project::removePluginFromSlot(*glue, 0, 1);
+    check(glue->channelInserts(0).plugin(1) == nullptr && std::fabs(peak() / dry - 1.0f) < 0.02f,
+          "VST3 slots: emptying a slot (right-click) takes the plugin out", rm);
+#ifdef _WIN32
+    _putenv_s("HEM_VST3_PICK", "");
+#else
+    unsetenv("HEM_VST3_PICK");
+#endif
+}
+
 void runVst3Gates() {
     const ScanReport scan = gate_Scanner();
     gate_ScanHangTimeout();
@@ -1279,6 +1348,7 @@ void runVst3Gates() {
     gate_InsertChainLive(scan);
     gate_MasterRackInEngine(scan);
     gate_PerChannelInsertInEngine(scan);
+    gate_TrackSlotButtons(scan);
 }
 
 } // namespace hem::test

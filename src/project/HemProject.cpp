@@ -139,13 +139,18 @@ std::vector<std::uint8_t> HemProject::toBytes() const {
         emitChunk(out, "SFZI", p);
     }
 
+    // "VST4" = the full slot (where it sits and which file it came from);
+    // older files hold "VST3" chunks, still read below.
     for (const auto& v : vst3Slots) {
         std::vector<std::uint8_t> p;
         appendString(p, v.pluginId);
+        appendString(p, v.modulePath);
+        appendLe32(p, static_cast<std::uint32_t>(v.channel));
+        appendLe32(p, static_cast<std::uint32_t>(v.slot));
         p.push_back(v.bypassed ? 1u : 0u);
         appendFloat(p, v.wetMix);
         appendBytes(p, v.state);
-        emitChunk(out, "VST3", p);
+        emitChunk(out, "VST4", p);
     }
     return out;
 }
@@ -230,6 +235,18 @@ HemProject HemProject::fromBytes(const std::vector<std::uint8_t>& bytes, bool* o
             Vst3SlotEntry v{};
             if (!readString(bytes, off, v.pluginId)) return HemProject{};
             if (off + 1 > payloadEnd) return HemProject{};
+            v.bypassed = bytes[off++] != 0;
+            if (off + 4 > payloadEnd) return HemProject{};
+            v.wetMix = readFloat(bytes.data() + off); off += 4;
+            if (!readBytes(bytes, off, v.state)) return HemProject{};
+            p.vst3Slots.push_back(std::move(v));
+        } else if (std::memcmp(tag, "VST4", 4) == 0) {
+            Vst3SlotEntry v{};
+            if (!readString(bytes, off, v.pluginId)) return HemProject{};
+            if (!readString(bytes, off, v.modulePath)) return HemProject{};
+            if (off + 9 > payloadEnd) return HemProject{};
+            v.channel = static_cast<std::int32_t>(readLe32(bytes.data() + off)); off += 4;
+            v.slot    = static_cast<std::int32_t>(readLe32(bytes.data() + off)); off += 4;
             v.bypassed = bytes[off++] != 0;
             if (off + 4 > payloadEnd) return HemProject{};
             v.wetMix = readFloat(bytes.data() + off); off += 4;

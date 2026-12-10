@@ -10,6 +10,9 @@
 #include "audio/AudioIo.hpp"
 #include "audio/DeviceManager.hpp"
 #include "project/ProjectCommands.hpp"
+#include "project/PluginSlots.hpp"
+#include "vst/Vst3Plugin.hpp"
+#include "vst/Vst3Scanner.hpp"
 
 #include <GLFW/glfw3.h>
 #include <imgui.h>
@@ -26,6 +29,10 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <future>
+#include <optional>
 
 namespace hem::ui {
 
@@ -59,7 +66,42 @@ struct App::Impl {
     double                      scrollNotches = 0.0;   // from the GLFW scroll callback
     std::string                 projectDir   = "./projects";
     std::string                 statusLine;
+
+    // VST3 plugin picker (Track Inspector slot buttons).
+    bool                        pickerOpen = false;
+    int                         pickChannel = 0;
+    int                         pickSlot    = 0;
+    int                         pickSel     = -1;
+    std::future<hem::vst::ScanReport>   scanJob;
+    std::optional<hem::vst::ScanReport> scan;
 };
+
+namespace {
+// Where the VST3 scan cache lives: the user's app-data folder.
+std::filesystem::path vst3CachePath() {
+#ifdef _WIN32
+    const char* base = std::getenv("APPDATA");
+    std::filesystem::path dir = base ? std::filesystem::path(base) : std::filesystem::path(".");
+    dir /= "HybridEliteMafia";
+    dir /= "RiffForgeStudio";
+#else
+    const char* home = std::getenv("HOME");
+    std::filesystem::path dir = home ? std::filesystem::path(home) / ".config" / "riffforge" : std::filesystem::path(".");
+#endif
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    return dir / "vst3_cache.json";
+}
+
+std::future<hem::vst::ScanReport> startScan(bool rescan) {
+    hem::vst::ScanOptions o;
+    o.cacheFile       = vst3CachePath();
+    o.probeExecutable = hem::vst::currentExecutablePath();   // a crashing plugin can't take the app down
+    return std::async(std::launch::async, [o, rescan] {
+        return rescan ? hem::vst::rescanVst3(o) : hem::vst::scanVst3(o);
+    });
+}
+} // namespace
 
 App::App(std::string faceplatesRoot)
     : impl_(std::make_unique<Impl>()), facesDir_(std::move(faceplatesRoot)) {}
@@ -141,6 +183,56 @@ bool App::init() {
     return true;
 }
 
+void App::drawPluginPicker() {
+    ImGui::SetNextWindowSize(ImVec2(560, 460), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(120, 120), ImGuiCond_FirstUseEver);
+    char title[96];
+    std::snprintf(title, sizeof title, "Plugin for track %d, slot %d###vst3picker",
+                  impl_->pickChannel + 1, impl_->pickSlot + 1);
+    if (!ImGui::Begin(title, &impl_->pickerOpen)) { ImGui::End(); return; }
+    if (impl_->scanJob.valid()) {
+        ImGui::TextUnformatted("Looking through your VST3 folders...");
+        ImGui::TextUnformatted("(the first time can take a minute; after that it is instant)");
+        ImGui::End();
+        return;
+    }
+    if (!impl_->scan) { ImGui::End(); return; }
+    const auto plugins = impl_->scan->plugins();
+    ImGui::Text("%d effect(s) found.  Double-click one to load it.", static_cast<int>(
+        std::count_if(plugins.begin(), plugins.end(), [](const auto& d) { return !d.isInstrument; })));
+    ImGui::BeginChild("##list", ImVec2(0, -70), true);
+    for (int i = 0; i < static_cast<int>(plugins.size()); ++i) {
+        const auto& d = plugins[static_cast<std::size_t>(i)];
+        if (d.isInstrument) continue;   // insert slots take effects
+        const std::string label = d.name + "   (" + d.vendor + ")";
+        if (ImGui::Selectable(label.c_str(), impl_->pickSel == i, ImGuiSelectableFlags_AllowDoubleClick)) {
+            impl_->pickSel = i;
+            if (ImGui::IsMouseDoubleClicked(0)) {
+                impl_->statusLine = hem::project::loadPluginIntoSlot(*impl_->glue, impl_->pickChannel,
+                                                                      impl_->pickSlot, d.modulePath, d.classUid);
+                impl_->pickerOpen = false;
+            }
+        }
+    }
+    ImGui::EndChild();
+    const bool canLoad = impl_->pickSel >= 0 && impl_->pickSel < static_cast<int>(plugins.size());
+    if (ImGui::Button("Load") && canLoad) {
+        const auto& d = plugins[static_cast<std::size_t>(impl_->pickSel)];
+        impl_->statusLine = hem::project::loadPluginIntoSlot(*impl_->glue, impl_->pickChannel,
+                                                              impl_->pickSlot, d.modulePath, d.classUid);
+        impl_->pickerOpen = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Rescan VST3 folders")) { impl_->scan.reset(); impl_->scanJob = startScan(true); }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) impl_->pickerOpen = false;
+    const auto fails = impl_->scan->failures();
+    if (!fails.empty())
+        ImGui::Text("%d plugin file(s) could not be loaded (see vst3_cache.json).", static_cast<int>(fails.size()));
+    ImGui::TextUnformatted("Right-click a full slot to empty it. Click it to open the plugin's window.");
+    ImGui::End();
+}
+
 void App::drawDevicePanel() {
     auto& dm = *impl_->devices;
     ImGui::SetNextWindowSize(ImVec2(460, 0), ImGuiCond_FirstUseEver);
@@ -213,6 +305,25 @@ int App::run() {
             }
         }
 
+        // Track Inspector VST3 slots: an empty slot opens the plugin list,
+        // a full one opens/closes the plugin's own window.
+        if (const auto click = hem::project::takeSlotClick(*impl_->glue, impl_->bus); click.channel >= 0) {
+            if (click.wantsPicker) {
+                impl_->pickerOpen  = true;
+                impl_->pickChannel = click.channel;
+                impl_->pickSlot    = click.slot;
+                impl_->pickSel     = -1;
+                if (!impl_->scan && !impl_->scanJob.valid()) impl_->scanJob = startScan(false);
+            } else {
+                impl_->statusLine = click.status;
+            }
+        }
+        if (impl_->scanJob.valid() &&
+            impl_->scanJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+            impl_->scan = impl_->scanJob.get();
+        // Plugins' own windows and parameter updates.
+        for (int ch = 0; ch < hem::ui::kMixerChannels; ++ch) impl_->glue->channelInserts(ch).idle();
+
         // Top-strip file ops: BOUNCE MASTER / SAVE / OPEN / NEW / IMPORT.
         auto cmd = hem::project::dispatchFileCommands(
             *impl_->glue, impl_->bus, impl_->projectDir);
@@ -221,14 +332,8 @@ int App::run() {
 
         // Auto-commit live take on REC -> any-other-state transition.
         if (impl_->io) {
-            const auto now = impl_->glue->transport().state();
-            const int target = impl_->glue->timeline().numTracks() > 0
-                             ? impl_->glue->timeline().numTracks() - 1 : 0;
-            const auto n = impl_->io->capture().onTransportEdge(
-                now, impl_->glue->timeline(), target);
-            if (n > 0) impl_->statusLine =
-                "[REC] Committed take (" + std::to_string(n) + " frames) to track "
-                + std::to_string(target);
+            auto st = hem::project::commitLiveTake(*impl_->glue, impl_->bus, impl_->io->capture());
+            if (!st.empty()) impl_->statusLine = std::move(st);
         }
 
         // F8 switches GPU <-> CPU drawing, to compare speed on this PC.
@@ -280,13 +385,31 @@ int App::run() {
                            static_cast<double>(winW ? winW : 1);
         const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
                            static_cast<double>(winH ? winH : 1);
-        const bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        const bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
         hem::ui::PointerMods mods;
         mods.fine = glfwGetKey(impl_->window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                     glfwGetKey(impl_->window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
+        // A click on one of the app's pop-up windows (plugin list, audio
+        // device) is not a click on the faceplate underneath.
+        if (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse && !impl_->prevMouseDown) {
+            down = false;
+            rdown = false;
+        }
         const bool onRoll = impl_->currentTab == hem::ui::Tab::BeatPianoRoll &&
                             hem::ui::PianoRollEditor::inGrid(cx, cy);
+        // Right-click on a full VST3 slot removes its plugin.
+        if (rdown && !impl_->prevRightDown) {
+            if (const auto* d = hem::ui::hitTest(impl_->currentTab, static_cast<int>(cx), static_cast<int>(cy))) {
+                const int p = static_cast<int>(d->param) - static_cast<int>(hem::ui::ParamId::Track_Vst3Slot1);
+                if (p >= 0 && p < hem::vst::InsertChain::kSlotCount) {
+                    const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
+                                              0, hem::ui::kMixerChannels - 1);
+                    auto st = hem::project::removePluginFromSlot(*impl_->glue, ch, p);
+                    if (!st.empty()) impl_->statusLine = std::move(st);
+                }
+            }
+        }
         if (down && !impl_->prevMouseDown) {
             impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
             if (!impl_->rollDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
@@ -356,6 +479,31 @@ int App::run() {
 
         if (impl_->showDevicePanel && impl_->devices)
             drawDevicePanel();
+        if (impl_->pickerOpen)
+            drawPluginPicker();
+
+        // Names of the plugins in the Track Inspector's slots, on the slots.
+        if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab) {
+            const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
+                                      0, hem::ui::kMixerChannels - 1);
+            auto& chain = impl_->glue->channelInserts(ch);
+            std::size_t nDecl = 0;
+            const auto* decl = hem::ui::controlManifest(nDecl);
+            auto* dl = ImGui::GetForegroundDrawList();
+            const float sx = static_cast<float>(winW) / hem::ui::kCanvasWidth;
+            const float sy = static_cast<float>(winH) / hem::ui::kCanvasHeight;
+            for (std::size_t i = 0; i < nDecl; ++i) {
+                const auto& d = decl[i];
+                if (d.tab != hem::ui::Tab::ArrangeRiffLab) continue;
+                const int slot = static_cast<int>(d.param) - static_cast<int>(hem::ui::ParamId::Track_Vst3Slot1);
+                if (slot < 0 || slot >= hem::vst::InsertChain::kSlotCount) continue;
+                const auto* pl = chain.plugin(slot);
+                const std::string label = pl ? pl->name() : std::string("+ add plugin");
+                dl->AddText(ImVec2(static_cast<float>(d.rect.x + 8) * sx,
+                                   static_cast<float>(d.rect.y + d.rect.h / 2 - 7) * sy),
+                            pl ? IM_COL32(0, 240, 255, 255) : IM_COL32(120, 130, 145, 255), label.c_str());
+            }
+        }
 
         // Status strip.
         if (!impl_->statusLine.empty()) {

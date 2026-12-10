@@ -1492,6 +1492,7 @@ int main() {
     hem::test::runRiffLabGates();
     hem::test::runForgeGates();
     hem::test::runPianoRollGates();
+    hem::test::runSessionGates();
 
     std::printf("---------------------------------------------------------------\n");
     std::printf("Results: %d passed, %d failed\n", g_passes, g_fails);

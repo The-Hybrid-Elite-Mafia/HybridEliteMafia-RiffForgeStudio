@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/AceStepLocalBridge.hpp"
+#include "audio/CaptureBuffer.hpp"
 
 #include <cstdint>
 #include <string>
@@ -50,6 +51,13 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
 // dialog is available (Linux CI, Windows headless builds). The App
 // layer on Windows replaces the canonical paths with ones returned by
 // the native file dialog.
+// Once per UI frame: while REC runs, collect the input; when the transport
+// leaves REC, put the take on the RECORD-ARMED track (the first armed
+// mixer channel; missing tracks up to it are created), at the playhead
+// position where recording began. Returns a status line or "".
+std::string commitLiveTake(hem::ui::EngineGlue& glue, const hem::ui::ParamBus& bus,
+                           hem::audio::CaptureBuffer& capture);
+
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                                  hem::ui::ParamBus&   bus,
                                  const std::string&   projectDir);

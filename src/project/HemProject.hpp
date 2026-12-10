@@ -36,6 +36,9 @@ struct MidiClipEntry {
 
 struct Vst3SlotEntry {
     std::string      pluginId;   // Steinberg uid string, e.g. "HEM.HushMoney"
+    std::string      modulePath; // the .vst3 file or bundle it was loaded from
+    std::int32_t     channel = 0;    // mixer channel 0..31 (-1 = master rack)
+    std::int32_t     slot    = 0;    // insert slot 0..5
     bool             bypassed = false;
     float            wetMix   = 1.0f;
     std::vector<std::uint8_t> state;     // opaque binary blob the plugin supplies
