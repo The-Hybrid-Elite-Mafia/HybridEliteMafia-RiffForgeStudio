@@ -3,6 +3,7 @@
 #include "ai/AceStepTags.hpp"
 #include "daw/Timeline.hpp"
 #include "daw/Transport.hpp"
+#include "dsp/Resampler.hpp"
 #include "dsp/RiffRepair.hpp"
 #include "instruments/OneNoteForger.hpp"
 #include "instruments/Sfz.hpp"
@@ -128,9 +129,9 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         auto wav = readWav(path);
         if (wav.numFrames() == 0) continue;
         auto src = std::make_shared<hem::SourceBuffer>();
-        src->sampleRate  = wav.sampleRate;
+        src->sampleRate  = fresh.sampleRate();
         src->numChannels = wav.numChannels;
-        src->channels    = std::move(wav.channels);
+        src->channels    = hem::dsp::resampleChannels(std::move(wav.channels), wav.sampleRate, fresh.sampleRate());
         hem::ClipPlacement pl;
         pl.timelineStartSamples = c.timelineStartSamples;
         pl.lengthSamples        = c.lengthSamples;

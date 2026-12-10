@@ -4,6 +4,10 @@
 #include "FakeAceServer.hpp"
 #include "audio/AudioIo.hpp"
 #include "project/ProjectCommands.hpp"
+#include "project/WavIo.hpp"
+#include "dsp/Resampler.hpp"
+#include <chrono>
+#include <filesystem>
 #include "ui/ControlInput.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
@@ -161,12 +165,79 @@ void gate_AceStudioStems() {
     fa::remove();
 }
 
+// Residual of `v` against the best-fit sine at `hz` (dB below the signal).
+double sineResidualDb(const std::vector<float>& v, double sr, double hz, std::size_t a, std::size_t b) {
+    double ss = 0, sc = 0, cc = 0, ys = 0, yc = 0;
+    for (std::size_t i = a; i < b; ++i) {
+        const double t = 2 * 3.14159265358979 * hz * static_cast<double>(i) / sr;
+        const double s0 = std::sin(t), c0 = std::cos(t), y = static_cast<double>(v[i]);
+        ss += s0 * s0; sc += s0 * c0; cc += c0 * c0; ys += y * s0; yc += y * c0;
+    }
+    const double det = ss * cc - sc * sc;
+    const double A = (ys * cc - yc * sc) / det, B = (yc * ss - ys * sc) / det;
+    double e = 0, p = 0;
+    for (std::size_t i = a; i < b; ++i) {
+        const double t = 2 * 3.14159265358979 * hz * static_cast<double>(i) / sr;
+        const double fit = A * std::sin(t) + B * std::cos(t);
+        const double d = static_cast<double>(v[i]) - fit;
+        e += d * d; p += fit * fit;
+    }
+    return 10.0 * std::log10(std::max(e, 1e-30) / std::max(p, 1e-30));
+}
+
+void gate_ImportResamples() {
+    namespace fs = std::filesystem;
+    const std::string dir = "build/_resample_gate";
+    std::error_code ec; fs::create_directories(dir, ec);
+    auto writeTone = [&](const std::string& name, int sr, double hz, double seconds, double hz2 = 0.0) {
+        hem::project::WavBuffer w; w.sampleRate = sr; w.numChannels = 1;
+        const auto n = static_cast<std::size_t>(seconds * sr);
+        w.channels.assign(1, std::vector<float>(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            double v = 0.4 * std::sin(2 * 3.14159265358979 * hz * static_cast<double>(i) / sr);
+            if (hz2 > 0) v += 0.4 * std::sin(2 * 3.14159265358979 * hz2 * static_cast<double>(i) / sr);
+            w.channels[0][i] = static_cast<float>(v);
+        }
+        hem::project::writeWav(dir + "/" + name, w, hem::project::WavFormat::Float32);
+        return dir + "/" + name;
+    };
+    // 44.1 kHz file in a 48 kHz project: same length in seconds, same pitch, clean.
+    hem::Timeline tl(48000);
+    const int t = tl.addTrack("cd");
+    tl.importWav(t, writeTone("cd.wav", 44100, 1000.0, 2.0), 0);
+    const auto& src = *tl.track(t).clips().front().source;
+    const double secs = static_cast<double>(src.frames()) / 48000.0;
+    const double res = sineResidualDb(src.channels[0], 48000.0, 1000.0, 4800, 91200);
+    check(std::fabs(secs - 2.0) < 0.001 && res < -90.0,
+          "IMPORT 44.1 kHz WAV: converted to 48 kHz -- same length, same 1 kHz pitch, residual far below hearing",
+          std::to_string(secs) + " s, residual " + std::to_string(res) + " dB");
+
+    // 96 kHz file: a 30 kHz tone (above the 24 kHz project limit) is removed, not folded down.
+    hem::Timeline tl2(48000);
+    const int t2 = tl2.addTrack("hires");
+    tl2.importWav(t2, writeTone("hires.wav", 96000, 5000.0, 1.0, 30000.0), 0);
+    const auto& s2 = *tl2.track(t2).clips().front().source;
+    const double res2 = sineResidualDb(s2.channels[0], 48000.0, 5000.0, 4800, 43200);
+    check(res2 < -80.0,
+          "IMPORT 96 kHz WAV: a 30 kHz tone is filtered out (no aliasing), the 5 kHz tone stays clean",
+          "everything but 5 kHz: " + std::to_string(res2) + " dB");
+
+    // Speed: a 3-minute stereo 44.1 kHz song.
+    std::vector<std::vector<float>> song(2, std::vector<float>(44100 * 180, 0.1f));
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto conv = hem::dsp::resampleChannels(std::move(song), 44100, 48000);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    check(conv.size() == 2 && conv[0].size() == 48000u * 180u,
+          "IMPORT conversion speed: a 3-minute stereo 44.1 kHz song", std::to_string(ms) + " ms in this workspace");
+}
+
 } // namespace
 
 void runSessionGates() {
     gate_RecordArmPicksTheTrack();
     gate_BankButtonsRouteTheStrips();
     gate_AceStudioStems();
+    gate_ImportResamples();
 }
 
 } // namespace hem::test

@@ -1,4 +1,5 @@
 #include "daw/Timeline.hpp"
+#include "dsp/Resampler.hpp"
 #include "project/WavIo.hpp"
 
 #include <algorithm>
@@ -36,9 +37,9 @@ bool Timeline::importWav(int trackIdx, const std::string& wavPath,
     if (buf.numFrames() == 0) return false;
 
     auto src = std::make_shared<SourceBuffer>();
-    src->sampleRate  = buf.sampleRate;
+    src->sampleRate  = sampleRate_;
     src->numChannels = buf.numChannels;
-    src->channels    = std::move(buf.channels);
+    src->channels    = hem::dsp::resampleChannels(std::move(buf.channels), buf.sampleRate, sampleRate_);
 
     ClipPlacement place;
     place.timelineStartSamples = startSample;
