@@ -79,16 +79,6 @@ Renderer::Renderer(std::string faceplatesRoot) : root_(std::move(faceplatesRoot)
 bool Renderer::ensureAssetsLoaded() {
     if (loaded_) return true;
     loaded_ = true;
-    for (int i = 0; i < 5; ++i) {
-        hem::png::Image img;
-        const std::string path = root_ + "/clean_plates/" + kPlateNames[i];
-        if (hem::png::load(path, img)) {
-            Image& e = plates_[i];
-            e.w = static_cast<int>(img.width);
-            e.h = static_cast<int>(img.height);
-            e.rgba = std::move(img.pixels);
-        }
-    }
     static const char* const kSprites[] = {
         "knob_cap_64.png","knob_ring_cyan_72.png","knob_ring_amber_72.png","knob_ring_green_72.png",
         "fader_cap_vertical.png","fader_track_vertical.png",
@@ -107,29 +97,34 @@ bool Renderer::ensureAssetsLoaded() {
         "transient_marker.png","pitch_blob.png",
         "launch_button_small.png","launch_button_large.png",
     };
-    for (const char* name : kSprites) {
+    const auto add = [&](std::string key, const std::string& path) {
+        Image e;
         hem::png::Image img;
-        const std::string path = root_ + "/sprites/" + name;
         if (hem::png::load(path, img)) {
-            Image& e = sprites_[name];
             e.w = static_cast<int>(img.width);
             e.h = static_cast<int>(img.height);
             e.rgba = std::move(img.pixels);
         }
-    }
+        index_.emplace(key, static_cast<int>(keys_.size()));
+        keys_.push_back(std::move(key));
+        images_.push_back(std::move(e));
+    };
+    // Plates first, at indices 0..4 (index == Tab value).
+    for (int i = 0; i < 5; ++i)
+        add(std::string("plate/") + kPlateNames[i], root_ + "/clean_plates/" + kPlateNames[i]);
+    for (const char* name : kSprites)
+        add(name, root_ + "/sprites/" + name);
     return true;
 }
 
-const Renderer::Image& Renderer::sprite(std::string_view name) const {
-    static Image empty;
-    const auto it = sprites_.find(std::string(name));
-    return (it == sprites_.end()) ? empty : it->second;
+const Renderer::Image& Renderer::imageAt(std::size_t i) const noexcept {
+    static const Image empty;
+    return i < images_.size() ? images_[i] : empty;
 }
 
-const Renderer::Image& Renderer::plate(Tab t) const {
-    static Image empty;
-    const auto it = plates_.find(static_cast<int>(t));
-    return (it == plates_.end()) ? empty : it->second;
+int Renderer::indexOf(std::string_view key) const noexcept {
+    const auto it = index_.find(std::string(key));
+    return it == index_.end() ? -1 : it->second;
 }
 
 void Renderer::drawSprite(PixelBuffer& dst, const Image& img, const Rect& r) const {
@@ -162,55 +157,37 @@ void Renderer::drawSprite(PixelBuffer& dst, const Image& img, const Rect& r) con
     }
 }
 
-void Renderer::overlayKnobIndicator(PixelBuffer& dst, const Rect& r,
-                                    float value01, Rgba8 accent) const {
-    const float v = std::clamp(value01, 0.0f, 1.0f);
-    // Sweep -135deg .. +135deg; v=0.5 is straight up.
-    const float ang = (-135.0f + v * 270.0f) * 3.14159265f / 180.0f;
-    const int cx = r.x + r.w / 2;
-    const int cy = r.y + r.h / 2;
-    const int radius = (std::min(r.w, r.h) / 2) - 4;
-    if (radius <= 2) return;
-    for (int i = 2; i < radius; ++i) {
+void Renderer::drawKnobNeedle(PixelBuffer& dst, const DrawOp& op) {
+    const int cx = op.rect.x + op.rect.w / 2;
+    const int cy = op.rect.y + op.rect.h / 2;
+    const double sa = std::sin(static_cast<double>(op.angleRad));
+    const double ca = std::cos(static_cast<double>(op.angleRad));
+    for (int i = 2; i < op.radius; ++i) {
         const double fi = static_cast<double>(i);
-        const int x = cx + static_cast<int>(std::sin(static_cast<double>(ang)) * fi);
-        const int y = cy - static_cast<int>(std::cos(static_cast<double>(ang)) * fi);
-        dst.putPixel(x,     y,     accent);
-        dst.putPixel(x + 1, y,     accent);
-        dst.putPixel(x,     y + 1, accent);
+        const int x = cx + static_cast<int>(sa * fi);
+        const int y = cy - static_cast<int>(ca * fi);
+        dst.putPixel(x,     y,     op.color);
+        dst.putPixel(x + 1, y,     op.color);
+        dst.putPixel(x,     y + 1, op.color);
     }
 }
 
-void Renderer::overlayFaderIndicator(PixelBuffer& dst, const Rect& r,
-                                     float value01, Rgba8 accent) const {
-    const float v = std::clamp(value01, 0.0f, 1.0f);
-    if (r.w > r.h) {
-        // horizontal
-        const int x = r.x + static_cast<int>(v * static_cast<float>(r.w - 1));
-        for (int py = r.y; py < r.y + r.h; ++py) {
-            dst.putPixel(x,     py, accent);
-            dst.putPixel(x + 1, py, accent);
-        }
-    } else {
-        // vertical (0 at bottom, 1 at top)
-        const int y = r.y + r.h - 1 - static_cast<int>(v * static_cast<float>(r.h - 1));
-        for (int px = r.x; px < r.x + r.w; ++px) {
-            dst.putPixel(px, y,     accent);
-            dst.putPixel(px, y + 1, accent);
-        }
-    }
-}
+void Renderer::buildDrawList(Tab tab, const ParamBus& bus, std::vector<DrawOp>& out) const {
+    out.clear();
 
-void Renderer::paintTab(Tab tab, const ParamBus& bus, PixelBuffer& dst) const {
-    if (dst.width() != kCanvasWidth || dst.height() != kCanvasHeight) {
-        dst.resize(kCanvasWidth, kCanvasHeight);
-    }
     // 1) clean chassis plate.
-    const Image& bg = plate(tab);
-    if (bg.valid()) {
-        drawSprite(dst, bg, Rect{0, 0, kCanvasWidth, kCanvasHeight});
+    const int plateIdx = static_cast<int>(tab);
+    if (imageAt(static_cast<std::size_t>(plateIdx)).valid()) {
+        DrawOp op;
+        op.type  = DrawOp::Type::Image;
+        op.image = plateIdx;
+        op.rect  = Rect{0, 0, kCanvasWidth, kCanvasHeight};
+        out.push_back(op);
     } else {
-        dst.clear(Rgba8{0x0B, 0x0D, 0x10, 0xFF});
+        DrawOp op;
+        op.type  = DrawOp::Type::Clear;
+        op.color = Rgba8{0x0B, 0x0D, 0x10, 0xFF};
+        out.push_back(op);
     }
 
     // 2) walk the manifest and stamp every control for this tab.
@@ -239,16 +216,41 @@ void Renderer::paintTab(Tab tab, const ParamBus& bus, PixelBuffer& dst) const {
 
         const Rgba8 accent = themeAccent(c.accent);
         const auto stamp = [&](const std::string& file, const Rect& r) {
-            const Image& img = sprite(file);
-            if (img.valid()) {
-                drawSprite(dst, img, r);
+            const int idx = indexOf(file);
+            if (idx >= 0 && imageAt(static_cast<std::size_t>(idx)).valid()) {
+                DrawOp op;
+                op.type  = DrawOp::Type::Image;
+                op.image = idx;
+                op.rect  = r;
+                out.push_back(op);
             } else {
-                // Missing asset -> fall back to a filled rect in the accent color.
-                Rgba8 tint = accent;
-                tint.a = 0x40;
-                dst.fillRect(r.x, r.y, r.w, r.h, tint);
-                dst.strokeRect(r.x, r.y, r.w, r.h, accent);
+                // Missing asset -> a filled rect in the accent color.
+                DrawOp fill;
+                fill.type  = DrawOp::Type::FillRect;
+                fill.rect  = r;
+                fill.color = accent;
+                fill.color.a = 0x40;
+                out.push_back(fill);
+                DrawOp stroke;
+                stroke.type  = DrawOp::Type::StrokeRect;
+                stroke.rect  = r;
+                stroke.color = accent;
+                out.push_back(stroke);
             }
+        };
+        // 2-pixel indicator line across the middle of a fader / slider cap.
+        const auto capLine = [&](const Rect& r) {
+            DrawOp op;
+            op.type  = DrawOp::Type::Bar;
+            op.color = accent;
+            if (r.w > r.h) {   // horizontal track: vertical line
+                const int x = r.x + static_cast<int>(0.5f * static_cast<float>(r.w - 1));
+                op.rect = Rect{x, r.y, 2, r.h};
+            } else {           // vertical track: horizontal line
+                const int y = r.y + r.h - 1 - static_cast<int>(0.5f * static_cast<float>(r.h - 1));
+                op.rect = Rect{r.x, y, r.w, 2};
+            }
+            out.push_back(op);
         };
 
         if (kind == ControlKind::FaderVert) {
@@ -257,25 +259,70 @@ void Renderer::paintTab(Tab tab, const ParamBus& bus, PixelBuffer& dst) const {
             const int capY = c.rect.y + static_cast<int>(
                 std::lround((1.0f - pos) * static_cast<float>(travel)));
             stamp("fader_track_vertical.png", c.rect);
-            stamp("fader_cap_vertical.png",
-                  Rect{c.rect.x, capY, c.rect.w, kFaderCapLength});
-            overlayFaderIndicator(dst, Rect{c.rect.x, capY, c.rect.w, kFaderCapLength},
-                                  0.5f, accent);
+            const Rect cap{c.rect.x, capY, c.rect.w, kFaderCapLength};
+            stamp("fader_cap_vertical.png", cap);
+            capLine(cap);
         } else if (kind == ControlKind::SliderHoriz) {
             const int travel = controlTravelPx(c);
             const int capX = c.rect.x + static_cast<int>(
                 std::lround(pos * static_cast<float>(travel)));
             stamp("slider_track_horizontal.png", c.rect);
-            stamp("slider_cap_horizontal.png",
-                  Rect{capX, c.rect.y, kSliderCapLength, c.rect.h});
-            overlayFaderIndicator(dst, Rect{capX, c.rect.y, kSliderCapLength, c.rect.h},
-                                  0.5f, accent);
+            const Rect cap{capX, c.rect.y, kSliderCapLength, c.rect.h};
+            stamp("slider_cap_horizontal.png", cap);
+            capLine(cap);
         } else {
             stamp(spriteFileFor(c.sprite, c.accent, active), c.rect);
-            if (kind == ControlKind::Knob)
-                overlayKnobIndicator(dst, c.rect, pos, accent);
+            if (kind == ControlKind::Knob) {
+                const float v = std::clamp(pos, 0.0f, 1.0f);
+                // Sweep -135deg .. +135deg; v=0.5 is straight up.
+                const int radius = (std::min(c.rect.w, c.rect.h) / 2) - 4;
+                if (radius > 2) {
+                    DrawOp op;
+                    op.type     = DrawOp::Type::KnobNeedle;
+                    op.rect     = c.rect;
+                    op.color    = accent;
+                    op.angleRad = (-135.0f + v * 270.0f) * 3.14159265f / 180.0f;
+                    op.radius   = radius;
+                    out.push_back(op);
+                }
+            }
         }
     }
+}
+
+void Renderer::execute(const std::vector<DrawOp>& ops, PixelBuffer& dst) const {
+    if (dst.width() != kCanvasWidth || dst.height() != kCanvasHeight)
+        dst.resize(kCanvasWidth, kCanvasHeight);
+    for (const DrawOp& op : ops) {
+        switch (op.type) {
+            case DrawOp::Type::Image:
+                drawSprite(dst, imageAt(static_cast<std::size_t>(op.image)), op.rect);
+                break;
+            case DrawOp::Type::Clear:
+                dst.clear(op.color);
+                break;
+            case DrawOp::Type::FillRect:
+                dst.fillRect(op.rect.x, op.rect.y, op.rect.w, op.rect.h, op.color);
+                break;
+            case DrawOp::Type::StrokeRect:
+                dst.strokeRect(op.rect.x, op.rect.y, op.rect.w, op.rect.h, op.color);
+                break;
+            case DrawOp::Type::KnobNeedle:
+                drawKnobNeedle(dst, op);
+                break;
+            case DrawOp::Type::Bar:
+                for (int py = op.rect.y; py < op.rect.y + op.rect.h; ++py)
+                    for (int px = op.rect.x; px < op.rect.x + op.rect.w; ++px)
+                        dst.putPixel(px, py, op.color);
+                break;
+        }
+    }
+}
+
+void Renderer::paintTab(Tab tab, const ParamBus& bus, PixelBuffer& dst) const {
+    std::vector<DrawOp> ops;
+    buildDrawList(tab, bus, ops);
+    execute(ops, dst);
 }
 
 } // namespace hem::ui

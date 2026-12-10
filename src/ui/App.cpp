@@ -3,6 +3,7 @@
 #ifdef HEM_BUILD_UI
 
 #include "ui/ControlInput.hpp"
+#include "ui/GpuCompositor.hpp"
 #include "ui/HitTest.hpp"
 #include "ui/Theme.hpp"
 #include "audio/AudioIo.hpp"
@@ -22,6 +23,7 @@
 #include <GL/gl.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 
 namespace hem::ui {
@@ -33,6 +35,17 @@ struct App::Impl {
     std::unique_ptr<hem::ui::EngineGlue> glue;
     std::unique_ptr<hem::ui::Renderer>   renderer;
     hem::ui::PixelBuffer        fb;
+    // GPU path (default): every plate/sprite uploaded once, frame built on
+    // the graphics card. CPU path: the old paint-everything-then-upload,
+    // kept as the fallback and for side-by-side timing (F8 switches).
+    hem::ui::GpuCompositor      gpu;
+    std::vector<hem::ui::DrawOp> ops;
+    bool                        useGpu = false;
+    bool                        prevF8 = false;
+    // Rolling UI timing, shown in the top bar.
+    double                      buildMsAvg = 0.0;   // building the frame (CPU time)
+    double                      frameMsAvg = 0.0;   // whole loop, window to window
+    std::chrono::steady_clock::time_point lastFrame{};
     hem::ui::Tab                currentTab = hem::ui::Tab::ArrangeRiffLab;
     std::unique_ptr<hem::audio::AudioIo>        io;
     std::unique_ptr<hem::audio::DeviceManager>  devices;
@@ -51,6 +64,7 @@ App::App(std::string faceplatesRoot)
 App::~App() {
     if (impl_->devices) impl_->devices->close();
     if (impl_->tex)     glDeleteTextures(1, &impl_->tex);
+    if (impl_->window)  impl_->gpu.shutdown();   // context is still current here
     if (impl_->window) {
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
@@ -113,6 +127,14 @@ bool App::init() {
     glBindTexture(GL_TEXTURE_2D, impl_->tex);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    // Hand every plate and sprite to the graphics card once.
+    impl_->useGpu = impl_->gpu.init(*impl_->renderer, [](const char* name) -> void* {
+        return reinterpret_cast<void*>(glfwGetProcAddress(name));
+    });
+    if (!impl_->useGpu)
+        impl_->statusLine = "[UI] GPU drawing unavailable (" + impl_->gpu.error() +
+                            "), using the CPU painter";
     return true;
 }
 
@@ -205,14 +227,35 @@ int App::run() {
                 + std::to_string(target);
         }
 
-        // Paint the current tab into the pixel buffer.
-        impl_->renderer->paintTab(impl_->currentTab, impl_->bus, impl_->fb);
+        // F8 switches GPU <-> CPU drawing, to compare speed on this PC.
+        const bool f8 = glfwGetKey(impl_->window, GLFW_KEY_F8) == GLFW_PRESS;
+        if (f8 && !impl_->prevF8 && impl_->gpu.ready()) impl_->useGpu = !impl_->useGpu;
+        impl_->prevF8 = f8;
 
-        // Upload to texture.
-        glBindTexture(GL_TEXTURE_2D, impl_->tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                     impl_->fb.width(), impl_->fb.height(),
-                     0, GL_RGBA, GL_UNSIGNED_BYTE, impl_->fb.data());
+        // Build the current tab's frame.
+        const auto t0 = std::chrono::steady_clock::now();
+        unsigned int frameTex = impl_->tex;
+        if (impl_->useGpu) {
+            // GPU: the graphics card assembles the picture from art it
+            // already holds; only the list of quads is sent.
+            impl_->renderer->buildDrawList(impl_->currentTab, impl_->bus, impl_->ops);
+            impl_->gpu.render(impl_->ops);
+            frameTex = impl_->gpu.frameTexture();
+        } else {
+            // CPU: paint all 1920x1080 pixels, then upload ~8 MB.
+            impl_->renderer->paintTab(impl_->currentTab, impl_->bus, impl_->fb);
+            glBindTexture(GL_TEXTURE_2D, impl_->tex);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                         impl_->fb.width(), impl_->fb.height(),
+                         0, GL_RGBA, GL_UNSIGNED_BYTE, impl_->fb.data());
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        const double buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        const double frameMs = impl_->lastFrame.time_since_epoch().count() == 0 ? 0.0
+            : std::chrono::duration<double, std::milli>(t1 - impl_->lastFrame).count();
+        impl_->lastFrame  = t1;
+        impl_->buildMsAvg = impl_->buildMsAvg * 0.95 + buildMs * 0.05;
+        if (frameMs > 0.0) impl_->frameMsAvg = impl_->frameMsAvg * 0.95 + frameMs * 0.05;
 
         // Mouse input -> HitTest -> ParamBus
         double mx, my;
@@ -259,7 +302,7 @@ int App::run() {
                      ImGuiWindowFlags_NoMove     | ImGuiWindowFlags_NoScrollbar |
                      ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoInputs);
         ImGui::GetWindowDrawList()->AddImage(
-            static_cast<ImTextureID>(impl_->tex),
+            static_cast<ImTextureID>(frameTex),
             ImVec2(0, 0),
             ImVec2(static_cast<float>(winW), static_cast<float>(winH)));
         ImGui::End();
@@ -281,6 +324,10 @@ int App::run() {
         }
         ImGui::SameLine();
         if (ImGui::Button("Audio Device")) impl_->showDevicePanel = !impl_->showDevicePanel;
+        ImGui::SameLine();
+        ImGui::Text("UI %s  build %.2f ms  frame %.1f ms (%.0f fps)  [F8 switch]",
+                    impl_->useGpu ? "GPU" : "CPU", impl_->buildMsAvg, impl_->frameMsAvg,
+                    impl_->frameMsAvg > 0.0 ? 1000.0 / impl_->frameMsAvg : 0.0);
         ImGui::End();
 
         if (impl_->showDevicePanel && impl_->devices)

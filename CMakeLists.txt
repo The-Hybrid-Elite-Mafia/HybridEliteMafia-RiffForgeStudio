@@ -17,7 +17,7 @@ endif()
 # --- Options --------------------------------------------------------------
 option(HEM_BUILD_TESTS       "Build forge_verification test suite"             ON)
 option(HEM_ENABLE_AVX2       "Enable AVX2 code paths when supported"           ON)
-option(HEM_BUILD_UI          "Build the ImGui/GLFW/OpenGL UI (Windows only)"   OFF)
+option(HEM_BUILD_UI          "Build the ImGui/GLFW/OpenGL UI (Windows; Linux for the GPU check)"   OFF)
 option(HEM_BUILD_AUDIO_IO    "Build the miniaudio WASAPI/ASIO backend"         ON)
 option(HEM_GENERATE_ASSETS   "Run the asset generator during build"            ON)
 option(HEM_WERROR            "Treat compiler warnings in HEM code as errors"   OFF)
@@ -29,9 +29,11 @@ if(MSVC)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -Wshadow -Wconversion
-                        -Wnon-virtual-dtor -Wold-style-cast -Wcast-align
-                        -Wunused -Woverloaded-virtual -Wdouble-promotion
-                        -Wformat=2)
+                        -Wcast-align -Wunused -Wdouble-promotion -Wformat=2
+                        # C++-only checks (GLFW's C sources would print noise)
+                        $<$<COMPILE_LANGUAGE:CXX>:-Wnon-virtual-dtor>
+                        $<$<COMPILE_LANGUAGE:CXX>:-Wold-style-cast>
+                        $<$<COMPILE_LANGUAGE:CXX>:-Woverloaded-virtual>)
 endif()
 
 if(HEM_WERROR)
@@ -123,6 +125,13 @@ if(HEM_BUILD_UI)
         GIT_TAG        v1.91.5
         GIT_SHALLOW    TRUE)
     FetchContent_MakeAvailable(glfw imgui)
+    # GLFW is outside code: our strict warnings (and -Werror) are for HEM
+    # code only, so switch them off for its own sources.
+    if(MSVC)
+        target_compile_options(glfw PRIVATE /w)
+    else()
+        target_compile_options(glfw PRIVATE -w)
+    endif()
 
     # Dear ImGui is header-only w/ a thin backend; build it as a static lib.
     add_library(hem_imgui STATIC
@@ -132,7 +141,8 @@ if(HEM_BUILD_UI)
         ${imgui_SOURCE_DIR}/imgui_widgets.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_glfw.cpp
         ${imgui_SOURCE_DIR}/backends/imgui_impl_opengl3.cpp)
-    target_include_directories(hem_imgui PUBLIC
+    # SYSTEM: Dear ImGui's own headers must not trip our -Werror warnings.
+    target_include_directories(hem_imgui SYSTEM PUBLIC
         ${imgui_SOURCE_DIR} ${imgui_SOURCE_DIR}/backends)
     target_link_libraries(hem_imgui PUBLIC glfw)
     if(MSVC)
@@ -141,7 +151,7 @@ if(HEM_BUILD_UI)
         target_compile_options(hem_imgui PRIVATE -w)
     endif()
 
-    target_sources(hem_core PRIVATE src/ui/App.cpp)
+    target_sources(hem_core PRIVATE src/ui/App.cpp src/ui/GpuCompositor.cpp)
     target_link_libraries(hem_core PUBLIC hem_imgui)
     find_package(OpenGL REQUIRED)
     target_link_libraries(hem_core PUBLIC OpenGL::GL)
@@ -258,6 +268,17 @@ if(HEM_BUILD_TESTS)
     target_link_libraries(riffforge_harness PRIVATE hem_core)
     target_include_directories(riffforge_harness PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # GPU compositor check (needs a display): draws every tab on the GPU and
+    # on the CPU with the same controls and compares them pixel by pixel,
+    # then times both paths. Exit 1 if the pictures disagree.
+    if(HEM_BUILD_UI)
+        add_executable(ui_gpu_check tests/ui_gpu_check.cpp)
+        target_link_libraries(ui_gpu_check PRIVATE hem_core)
+        target_include_directories(ui_gpu_check PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+        add_dependencies(ui_gpu_check gen_assets)
+    endif()
 endif()
 
 message(STATUS "HEM RiffForge Studio: core library configured "
