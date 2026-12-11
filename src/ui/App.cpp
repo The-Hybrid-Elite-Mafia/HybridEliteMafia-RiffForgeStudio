@@ -192,6 +192,10 @@ bool App::init() {
     // The studio opens silent: the 32-step beat stays empty until you press
     // ONE-CLICK BEAT GENERATE or click steps, so PLAY plays only your audio.
     impl_->glue->setBeatPattern(hem::midi::BeatPattern{});
+    // Find the installed VST3 plugins right away (in the background, using
+    // the saved list for files that have not changed), so the VST3 PLUGINS
+    // browser and the insert-slot picker are filled without waiting.
+    impl_->scanJob = startScan(false);
     impl_->renderer  = std::make_unique<hem::ui::Renderer>(facesDir_);
     impl_->renderer->ensureAssetsLoaded();
     impl_->fb.resize(hem::ui::kCanvasWidth, hem::ui::kCanvasHeight);
@@ -597,6 +601,24 @@ int App::run() {
                 impl_->face.state().browserTab = hem::ui::browserTabHit(ix, iy);
                 if (impl_->face.state().browserTab == 2 && !impl_->scan && !impl_->scanJob.valid())
                     impl_->scanJob = startScan(false);
+            } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && impl_->face.state().browserTab == 2 &&
+                       impl_->scan && hem::ui::browserRowHit(ix, iy) >= 0) {
+                // Click a plugin in the VST3 list: it goes into the selected
+                // track's first empty insert slot.
+                const auto plugins = impl_->scan->plugins();
+                const int idx = impl_->face.state().browserScroll + hem::ui::browserRowHit(ix, iy);
+                if (idx >= 0 && idx < static_cast<int>(plugins.size())) {
+                    const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
+                                              0, hem::ui::kMixerChannels - 1);
+                    auto& chain = impl_->glue->channelInserts(ch);
+                    int slot = -1;
+                    for (int k = 0; k < hem::vst::InsertChain::kSlotCount; ++k)
+                        if (!chain.occupied(k)) { slot = k; break; }
+                    const auto& d = plugins[static_cast<std::size_t>(idx)];
+                    impl_->statusLine = slot < 0
+                        ? "[VST3] Track " + std::to_string(ch + 1) + " has all 6 insert slots full. Right-click a slot to empty it."
+                        : hem::project::loadPluginIntoSlot(*impl_->glue, ch, slot, d.modulePath, d.classUid);
+                }
             } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::trackRowHit(ix, iy) >= 0) {
                 const int row = hem::ui::trackRowHit(ix, iy);
                 if (row < impl_->glue->timeline().numTracks())
@@ -615,10 +637,20 @@ int App::run() {
         // The browser's list: VST3 plugins once scanned.
         {
             auto& items = impl_->face.state().browserItems;
+            auto& note  = impl_->face.state().browserNote;
             items.clear();
-            if (impl_->face.state().browserTab == 2 && impl_->scan)
-                for (const auto& p : impl_->scan->plugins()) items.push_back(p.name);
-            else if (impl_->face.state().browserTab != 2)
+            note.clear();
+            if (impl_->face.state().browserTab == 2) {
+                if (impl_->scan) {
+                    for (const auto& p : impl_->scan->plugins()) items.push_back(p.name);
+                    const auto fails = impl_->scan->failures().size();
+                    note = std::to_string(items.size()) + " plug-ins. Click one to add it to the selected track." +
+                           (fails ? " (" + std::to_string(fails) + " file(s) would not load)" : "");
+                    if (items.empty()) note = "No VST3 plug-ins found in your VST3 folders.";
+                } else {
+                    note = "Finding your VST3 plug-ins...";
+                }
+            } else if (impl_->face.state().browserTab != 2)
                 for (int t = 0; t < impl_->glue->timeline().numTracks(); ++t)
                     for (const auto& c : impl_->glue->timeline().track(t).clips())
                         items.push_back(c.clip.name());
@@ -637,6 +669,14 @@ int App::run() {
         // Right-click resets a knob/fader/slider to its default.
         if (rdown && !impl_->prevRightDown)
             impl_->input.resetToDefault(impl_->currentTab, cx, cy);
+        // Wheel over the browser list scrolls it three rows per notch.
+        if (impl_->scrollNotches != 0.0 && impl_->currentTab == hem::ui::Tab::ArrangeRiffLab &&
+            hem::ui::browserRowHit(static_cast<int>(cx), static_cast<int>(cy)) >= 0) {
+            auto& st = impl_->face.state();
+            const int maxFirst = std::max(0, static_cast<int>(st.browserItems.size()) - hem::ui::browserVisibleRows());
+            st.browserScroll = std::clamp(st.browserScroll + (impl_->scrollNotches > 0 ? -3 : 3), 0, maxFirst);
+            impl_->scrollNotches = 0.0;
+        }
         // Wheel over the Arrange timeline scrolls it a bar per notch.
         if (impl_->scrollNotches != 0.0 && impl_->currentTab == hem::ui::Tab::ArrangeRiffLab &&
             hem::ui::arrangeLanesHit(static_cast<int>(cx), static_cast<int>(cy))) {

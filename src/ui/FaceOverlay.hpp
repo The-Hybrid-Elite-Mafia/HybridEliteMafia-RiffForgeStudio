@@ -45,6 +45,8 @@ struct FaceState {
     std::array<std::string, 6> inserts;  // selected track's VST3 slots ("" = empty)
     int    browserTab = 2;             // 0 SFZ, 1 SPLICE, 2 VST3
     std::vector<std::string> browserItems;
+    std::string browserNote;           // shown above the list ("156 plug-ins ...", "Scanning ...")
+    int    browserScroll = 0;          // first list row shown
 
     // Tab 2
     std::array<std::string, 8> stripNames;
@@ -87,6 +89,10 @@ std::vector<Rect> faceGlowRects();
 int  tabHit(Tab current, int x, int y) noexcept;
 int  browserTabHit(int x, int y) noexcept;
 int  trackRowHit(int x, int y) noexcept;
+// Browser list: which visible row (0-based) a point is on, or -1.
+int  browserRowHit(int x, int y) noexcept;
+// How many list rows fit in the browser.
+int  browserVisibleRows() noexcept;
 int  bankArrowHit(int x, int y) noexcept;       // -1 none, 0 left, 1 right
 bool audioPanelHit(Tab current, int x, int y) noexcept;
 int  zoomButtonHit(int x, int y) noexcept;      // Arrange: -1 none, 0 zoom out, 1 zoom in

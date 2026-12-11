@@ -10,6 +10,11 @@
 namespace hem::ui {
 
 namespace {
+// Browser list rows: first row under the one-line note, 26 px apart.
+constexpr int kBrowserListTop = 34;
+constexpr int kBrowserRowH    = 26;
+}
+namespace {
 
 constexpr Rgba8 kCyan  {0x00, 0xF0, 0xFF, 0xFF};
 constexpr Rgba8 kAmber {0xFF, 0x8C, 0x00, 0xFF};
@@ -149,13 +154,17 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
         rd.textIn(out, bt[i], kArrBrowserTabs[i], 12, on ? kCyan : kText);
     }
     int y = kArrBrowserList.y + 10;
-    if (s.browserItems.empty())
-        rd.text(out, s.browserTab == 2 ? "Click an insert slot to scan for VST3s" : "Drop .wav / .sfz files on the window",
+    if (!s.browserNote.empty())
+        rd.text(out, s.browserNote, kArrBrowserList.x + 12, y, 12, kDim, Align::Left, kArrBrowserList.w - 20);
+    else if (s.browserItems.empty())
+        rd.text(out, "Drop .wav / .sfz files on the window",
                 kArrBrowserList.x + 12, y, 12, kDim, Align::Left, kArrBrowserList.w - 20);
-    for (const auto& item : s.browserItems) {
+    y = kArrBrowserList.y + kBrowserListTop;
+    const int first = std::clamp(s.browserScroll, 0, std::max(0, static_cast<int>(s.browserItems.size()) - 1));
+    for (std::size_t i = static_cast<std::size_t>(first); i < s.browserItems.size(); ++i) {
         if (y + 22 > kArrBrowserList.y + kArrBrowserList.h) break;
-        rd.text(out, item, kArrBrowserList.x + 14, y, 14, kText, Align::Left, kArrBrowserList.w - 24);
-        y += 26;
+        rd.text(out, s.browserItems[i], kArrBrowserList.x + 14, y, 14, kText, Align::Left, kArrBrowserList.w - 24);
+        y += kBrowserRowH;
     }
 
     // Zoom buttons (the two squares at the top-left of the timeline).
@@ -436,6 +445,18 @@ int tabHit(Tab current, int x, int y) noexcept {
     for (int i = 0; i < 5; ++i)
         if (inside(g.tabs[static_cast<std::size_t>(i)], x, y)) return i;
     return -1;
+}
+
+int browserVisibleRows() noexcept {
+    return (layout::kArrBrowserList.h - kBrowserListTop - 22) / kBrowserRowH + 1;
+}
+
+int browserRowHit(int x, int y) noexcept {
+    const auto& L = layout::kArrBrowserList;
+    const int top = L.y + kBrowserListTop - 4;
+    if (x < L.x || x >= L.x + L.w || y < top || y >= L.y + L.h) return -1;
+    const int row = (y - top) / kBrowserRowH;
+    return row < browserVisibleRows() ? row : -1;
 }
 
 int browserTabHit(int x, int y) noexcept {

@@ -9,6 +9,8 @@
 #include "dsp/Yin.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
+#include "ui/FaceLayout.hpp"
+#include "ui/FaceOverlay.hpp"
 #include "ui/ParamBus.hpp"
 
 #include <algorithm>
@@ -310,7 +312,22 @@ void gate_RiffLabMelody() {
 
 } // namespace
 
+void gate_BrowserListRows() {
+    // The VST3 browser list: every visible row is clickable, rows map in
+    // order, and points outside the list are not rows.
+    const auto& L = hem::ui::layout::kArrBrowserList;
+    const int rows = hem::ui::browserVisibleRows();
+    bool inOrder = rows >= 15;
+    for (int r = 0; r < rows && inOrder; ++r)
+        inOrder = hem::ui::browserRowHit(L.x + 40, L.y + 34 + r * 26 + 8) == r;
+    const bool outside = hem::ui::browserRowHit(L.x - 5, L.y + 60) == -1 &&
+                         hem::ui::browserRowHit(L.x + 40, L.y + L.h + 5) == -1 &&
+                         hem::ui::browserRowHit(L.x + 40, L.y + 5) == -1;
+    check(inOrder && outside, "Browser: VST3 list rows are clickable top to bottom", std::to_string(rows) + " rows shown");
+}
+
 void runRiffLabGates() {
+    gate_BrowserListRows();
     gate_RiffLabNeutralByDefault();
     gate_RiffLabTune();
     gate_RiffLabSpeedAndQuantize();
