@@ -2,6 +2,7 @@
 #include "dsp/AudioToMidi.hpp"
 #include "midi/MidiFile.hpp"
 #include "project/WavIo.hpp"
+#include "project/AudioFileRead.hpp"
 
 #include <vector>
 
@@ -10,7 +11,7 @@ namespace hem::dsp {
 bool extractAudioFileToMidiFile(const std::string& wavInPath,
                                 const std::string& midiOutPath,
                                 double bpm) {
-    auto buf = hem::project::readWav(wavInPath);
+    auto buf = hem::project::readAudioFile(wavInPath);
     if (buf.numChannels == 0 || buf.numFrames() <= 0) return false;
 
     const std::size_t frames = static_cast<std::size_t>(buf.numFrames());

@@ -24,6 +24,12 @@ public:
     const FaceState& state() const noexcept { return s_; }
     FaceState&       state()       noexcept { return s_; }
 
+    // Arrange timeline view: scroll by whole bars (mouse wheel over the
+    // lanes) and zoom (the two square buttons: fewer / more bars shown).
+    // While the song plays the view pages along with the playhead.
+    void scrollBars(int bars) noexcept;
+    void zoom(int dir) noexcept;          // -1 zoom out (more bars), +1 in
+
 private:
     const std::vector<float>& peaksOf(const std::vector<float>& mono, std::size_t offset,
                                       std::size_t length, int bins);

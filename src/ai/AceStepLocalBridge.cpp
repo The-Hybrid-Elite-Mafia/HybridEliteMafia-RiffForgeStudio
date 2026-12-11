@@ -254,6 +254,12 @@ AceStepLocalBridge::perform(const std::string& method, const std::string& path,
 
 #endif
 
+bool AceStepLocalBridge::isServerUp() {
+    int status = 0;
+    (void)perform("GET", "/", {}, "", status);
+    return status > 0;
+}
+
 ReleaseTaskResponse AceStepLocalBridge::postReleaseTask(const ReleaseTaskRequest& req) {
     ReleaseTaskResponse out{};
 

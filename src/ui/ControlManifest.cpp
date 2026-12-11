@@ -177,9 +177,13 @@ void buildMixerTab(std::vector<ControlDecl>& out) {
         b.add(tag + "Fader", {faderX[ch] - 22, 660, 44, 202}, SpriteKind::FaderCapVert, Accent::Cyan, f(MixerField::Fader), "mix/fader_cap", {}, ch);
     }
 
-    b.add("Master.MonitorLevel", {1540, 745, 128, 128}, SpriteKind::KnobRingAmber, Accent::Amber, ParamId::Master_MonitorLevel, "mix/knob_big");
+    // Master section, as the plate labels it: the big unlabelled circle is
+    // the master volume, the small hole under MONITOR LEVEL is the monitor
+    // (speaker/headphone) level, the slot under STEREO WIDTH is the width.
+    b.add("Master.Volume",       {1540, 745, 128, 128}, SpriteKind::KnobRingCyan,  Accent::Cyan,  ParamId::Track_MasterFader,   "mix/knob_big");
     b.add("Master.StereoWidth",  {1757, 758, 56, 23},   SpriteKind::SliderTrackH,  Accent::Cyan,  ParamId::Master_StereoWidth,  "cap:forge/ridged");
-    b.add("Master.Polarity",     {1763, 822, 45, 45},   SpriteKind::ButtonPhase,   Accent::White, ParamId::Master_Polarity,     "arr/round", "\xC3\x98");
+    b.add("Master.MonitorLevel", {1763, 822, 45, 45},   SpriteKind::KnobRingAmber, Accent::Amber, ParamId::Master_MonitorLevel, "mix/knob_sm");
+    b.add("Master.Polarity",     {1700, 836, 36, 36},   SpriteKind::ButtonPhase,   Accent::White, ParamId::Master_Polarity,     "arr/round", "\xC3\x98");
 }
 
 // ---- Tab 3 INSTRUMENT FORGE -----------------------------------------------
@@ -193,10 +197,10 @@ void buildInstrumentTab(std::vector<ControlDecl>& out) {
     b.add("OneNote.ForgeExportSfz", {784, 460, 120, 30}, SpriteKind::LaunchButton, Accent::Amber, ParamId::OneNote_ForgeExportSfz, "forge/btn", "FORGE .SFZ");
     b.add("OneNote.AutoTrim",       {650, 502, 118, 30}, SpriteKind::ButtonStop,   Accent::Cyan,  ParamId::OneNote_AutoTrim,       "forge/btn", "AUTO-TRIM");
     b.add("OneNote.LoopCrossfade",  {784, 502, 119, 30}, SpriteKind::ButtonStop,   Accent::Cyan,  ParamId::OneNote_LoopCrossfade,  "forge/btn", "LOOP CROSSFADE");
-    b.add("OneNote.Layer1", {122, 573, 386, 32}, SpriteKind::ButtonStop, Accent::Cyan,  ParamId::OneNote_Layer1, "forge/btn", "LAYER 1");
-    b.add("OneNote.Layer2", {531, 573, 385, 32}, SpriteKind::ButtonStop, Accent::Cyan,  ParamId::OneNote_Layer2, "forge/btn", "LAYER 2");
-    b.add("OneNote.Layer3", {122, 625, 386, 35}, SpriteKind::ButtonStop, Accent::White, ParamId::OneNote_Layer3, "forge/btn", "LAYER 3");
-    b.add("OneNote.Layer4", {532, 625, 384, 35}, SpriteKind::ButtonStop, Accent::White, ParamId::OneNote_Layer4, "forge/btn", "LAYER 4");
+    b.add("OneNote.Layer1", {122, 573, 386, 32}, SpriteKind::ButtonStop, Accent::Cyan,  ParamId::OneNote_Layer1, "forge/btn");   // label drawn live (what it holds)
+    b.add("OneNote.Layer2", {531, 573, 385, 32}, SpriteKind::ButtonStop, Accent::Cyan,  ParamId::OneNote_Layer2, "forge/btn");   // label drawn live (what it holds)
+    b.add("OneNote.Layer3", {122, 625, 386, 35}, SpriteKind::ButtonStop, Accent::White, ParamId::OneNote_Layer3, "forge/btn");   // label drawn live (what it holds)
+    b.add("OneNote.Layer4", {532, 625, 384, 35}, SpriteKind::ButtonStop, Accent::White, ParamId::OneNote_Layer4, "forge/btn");   // label drawn live (what it holds)
 
     // ADSR / formant / velocity knobs along the bottom of the capture window.
     struct K { ParamId p; const char* n; const char* l; Accent a; };
@@ -228,7 +232,7 @@ void buildInstrumentTab(std::vector<ControlDecl>& out) {
     for (int i = 0; i < 6; ++i)
         b.add(std::string("Phys.") + phys[i].n, {pcx[i % 3] - 35, pcy[i / 3] - 35, 70, 70},
               SpriteKind::KnobRingCyan, phys[i].a, phys[i].p, "forge/knob");
-    b.add("Phys.ExciterType",   {1020, 506, 59, 19}, SpriteKind::ToggleUp,     Accent::Amber, ParamId::Phys_ExciterType, "forge/switch");
+    b.add("Phys.ExciterType",   {1020, 506, 59, 19}, SpriteKind::ToggleUp,     Accent::Amber, ParamId::Phys_ExciterType, "forge/mini");   // two-position switch: LOOP / PLUCK
     b.add("Phys.FretBuzz",      {1727, 505, 59, 20}, SpriteKind::SliderTrackH, Accent::Amber, ParamId::Phys_FretBuzz,      "forge/mini");
     b.add("Phys.GlideTime",     {1727, 556, 59, 20}, SpriteKind::SliderTrackH, Accent::Cyan,  ParamId::Phys_GlideTime,     "forge/mini");
     b.add("Phys.WoodDamping",   {1020, 642, 59, 20}, SpriteKind::SliderTrackH, Accent::Amber, ParamId::Phys_WoodDamping,   "forge/mini");
@@ -353,6 +357,9 @@ void buildAceTab(std::vector<ControlDecl>& out) {
         b.add("Ace.Stem" + std::to_string(i + 1) + ".Fader",  {1586, y - 1, 100, 22}, SpriteKind::SliderTrackH, Accent::Cyan, fp, "cap:ace/slider_cap");
         b.add("Ace.Stem" + std::to_string(i + 1) + ".Import", {1771, y, 69, 20},       SpriteKind::ButtonStop,   Accent::Amber, ip, "ace/btn", "IMPORT");
     }
+    // FULL MIXDOWN (MASTER) row: the master volume on its slider (the box
+    // at the end of the row shows its level; row 13 imports the full mix).
+    b.add("Ace.Mixdown.Volume", {1586, layout::kAceMasterRowY - 1, 100, 22}, SpriteKind::SliderTrackH, Accent::Cyan, ParamId::Track_MasterFader, "cap:ace/slider_cap");
     b.add("File.ImportStems",     {986, 841, 189, 39},  SpriteKind::ButtonStop,   Accent::Cyan,  ParamId::FileImportStems,  "ace/btn", "IMPORT STEMS");
     b.add("File.BounceMaster",    {1208, 841, 128, 39}, SpriteKind::ButtonStop,   Accent::Amber, ParamId::FileBounceMaster, "ace/btn", "BOUNCE");
     b.add("File.ExportStems",     {1368, 841, 141, 39}, SpriteKind::ButtonStop,   Accent::Amber, ParamId::FileExportStems,  "ace/btn", "EXPORT STEMS");

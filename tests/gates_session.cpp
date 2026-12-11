@@ -12,6 +12,9 @@
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
+#include "ui/FaceFeed.hpp"
+#include "project/AudioFileRead.hpp"
+#include "project/HemProject.hpp"
 
 #include <cmath>
 #include <string>
@@ -237,9 +240,132 @@ void gate_ImportResamples() {
           "IMPORT conversion speed: a 3-minute stereo 44.1 kHz song", std::to_string(ms) + " ms in this workspace");
 }
 
+// IMPORT takes MP3 and FLAC (Suno downloads), not just WAV: the real IMPORT
+// button path, headless (it takes every song file in the project folder).
+void gate_ImportCompressed() {
+    namespace fs = std::filesystem;
+#ifndef HEM_TEST_FIXTURE_DIR
+#define HEM_TEST_FIXTURE_DIR "tests/fixtures"
+#endif
+    const fs::path fx(HEM_TEST_FIXTURE_DIR);
+    const std::string dir = "build/_import_mp3_gate";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    fs::copy_file(fx / "tone440_1s.mp3",  fs::path(dir) / "tone440_1s.mp3", fs::copy_options::overwrite_existing, ec);
+    fs::copy_file(fx / "tone440_1s.flac", fs::path(dir) / "tone440_1s.flac", fs::copy_options::overwrite_existing, ec);
+
+    hem::ui::EngineGlue glue(48000.0);
+    hem::ui::ParamBus bus;
+    bus.fire(hem::ui::ParamId::FileImportStems);
+    const std::string msg = hem::project::dispatchFileCommands(glue, bus, dir);
+    auto& tl = glue.timeline();
+    bool ok = tl.numTracks() == 2;
+    std::string detail = msg;
+    for (int t = 0; ok && t < tl.numTracks(); ++t) {
+        const auto& clips = tl.track(t).clips();
+        if (clips.empty() || !clips.front().source) { ok = false; break; }
+        const auto& ch = clips.front().source->channels[0];
+        const double secs = static_cast<double>(ch.size()) / 48000.0;
+        // Pitch from zero crossings over the middle half second.
+        int zc = 0;
+        const std::size_t a = 12000, b = 36000;
+        for (std::size_t i = a + 1; i < b && i < ch.size(); ++i)
+            if ((ch[i - 1] < 0.0f) != (ch[i] < 0.0f)) ++zc;
+        const double hz = zc / 2.0 / (static_cast<double>(b - a) / 48000.0);
+        detail += " | " + tl.track(t).name() + ": " + std::to_string(secs) + " s, " + std::to_string(hz) + " Hz";
+        if (std::fabs(secs - 1.0) > 0.08 || std::fabs(hz - 440.0) > 4.0) ok = false;
+    }
+    check(ok, "IMPORT MP3 + FLAC: both land on their own track, 1 s long, 440 Hz, at 48 kHz", detail);
+}
+
+// The typed lyric script reaches ACE-Step as bracketed sections, without
+// parenthetical echoes, and survives SAVE / OPEN.
+void gate_LyricScript() {
+    const auto ls = hem::project::parseLyricScript(
+        "[Intro - Solo Banjo Riff]\n\n[Verse 1]\nrolled in on a diesel (yeah)\nbanjo on the dash\n\n[Hook / Chorus]\nride it out\n");
+    const std::string field = ls.toLyricsField();
+    const bool shape = ls.sections.size() == 3 && ls.sections[1].first == "Verse 1" &&
+                       ls.sections[1].second == "rolled in on a diesel\nbanjo on the dash" &&
+                       field.find("(yeah)") == std::string::npos && field.find("[Hook / Chorus]") != std::string::npos;
+    hem::project::HemProject p;
+    p.aceLyrics = "[Verse 1]\nline one";
+    p.hasAceLyrics = true;
+    bool ok = false;
+    const auto back = hem::project::HemProject::fromBytes(p.toBytes(), &ok);
+    check(shape && ok && back.hasAceLyrics && back.aceLyrics == p.aceLyrics,
+          "LYRIC SCRIPT EDITOR: typed sections go to ACE-Step as [Section] blocks, (echoes) dropped, saved in .hemproj",
+          field);
+}
+
+// A LAYER loaded from a sound file (MP3 here) lands in the forger, keeps its
+// name for the button, and puts the keys on the forged instrument.
+void gate_ForgeLayerFromFile() {
+    const auto wav = hem::project::readAudioFile(std::string(HEM_TEST_FIXTURE_DIR) + "/tone440_1s.mp3");
+    hem::ui::EngineGlue glue(48000.0);
+    hem::ui::ParamBus bus;
+    std::vector<float> mono(static_cast<std::size_t>(wav.numFrames()), 0.0f);
+    for (const auto& ch : wav.channels)
+        for (std::size_t i = 0; i < mono.size(); ++i) mono[i] += ch[i] / static_cast<float>(wav.numChannels);
+    glue.loadForgeLayer(1, std::move(mono), wav.sampleRate, "tone440_1s.mp3");
+    glue.sync(bus);
+    glue.settleForge(bus);
+    const bool loaded = glue.forgeBench().hasLayer(1) && glue.forgeLayerNames()[1] == "tone440_1s.mp3";
+    const float root = glue.forgeBench().rootHz(1);
+    check(loaded && std::lround(bus.get(hem::ui::ParamId::Phys_Mode)) == 3 && std::fabs(root - 440.0f) < 5.0f,
+          "FORGE LAYER from a file: MP3 loads into layer 2, button shows its name, keys play it, root found",
+          "root " + std::to_string(root) + " Hz, mode " + std::to_string(bus.get(hem::ui::ParamId::Phys_Mode)));
+}
+
+// The Arrange timeline pages with the song: at bar 20 the view shows bars
+// 14-26 and the ruler starts at 14; the zoom buttons change how many bars.
+void gate_TimelinePages() {
+    hem::ui::EngineGlue glue(48000.0);
+    hem::ui::ParamBus bus;
+    auto src = std::make_shared<hem::SourceBuffer>();
+    src->sampleRate = 48000; src->numChannels = 1;
+    src->channels.assign(1, std::vector<float>(48000 * 120, 0.1f));   // 2 minutes = 60 bars at 120 BPM
+    hem::ClipPlacement pl; pl.lengthSamples = src->frames();
+    const int t = glue.timeline().addTrack("song");
+    glue.timeline().addClipToTrack(t, src, pl);
+    glue.transport().setPositionSamples(static_cast<std::int64_t>(48000.0 * 2.0 * 19.5));   // bar 20
+    glue.transport().setState(hem::Transport::State::Playing);
+    hem::ui::FaceFeed feed;
+    feed.update(glue, bus, hem::ui::Tab::ArrangeRiffLab, 1.0 / 60.0);
+    const auto& s = feed.state();
+    const bool paged = s.viewStartBar == 13 && s.playhead > 0.4 && s.playhead < 0.6 &&
+                       !s.tracks.empty() && !s.tracks[0].clips.empty();
+    const int before = s.viewBars;
+    feed.zoom(-1);
+    const int out = feed.state().viewBars;
+    check(paged && out > before,
+          "ARRANGE timeline: follows the playhead past bar 13 (view starts at bar 14), zoom shows more bars",
+          "start bar " + std::to_string(s.viewStartBar + 1) + ", playhead " + std::to_string(s.playhead) +
+          ", zoom " + std::to_string(before) + " -> " + std::to_string(out) + " bars");
+    glue.transport().setState(hem::Transport::State::Stopped);
+}
+
+// The ACE light: answering server = up; nothing listening = down.
+void gate_AceServerCheck() {
+    hem::test::fakeace::install();
+    hem::ai::AceStepLocalBridge up;
+    const bool a = up.isServerUp();
+    hem::test::fakeace::remove();
+    hem::ai::AceStepLocalBridge down;
+    down.setServer("127.0.0.1", 1);   // nothing listens on port 1
+    const bool b = down.isServerUp();
+    check(a && !b, "ACE light: green only when the ACE-Step server answers, red when nothing is running",
+          std::string("stand-in server: ") + (a ? "up" : "down") + ", empty port: " + (b ? "up" : "down"));
+}
+
 } // namespace
 
 void runSessionGates() {
+    gate_LyricScript();
+    gate_ForgeLayerFromFile();
+    gate_TimelinePages();
+    gate_AceServerCheck();
+    gate_ImportCompressed();
     gate_RecordArmPicksTheTrack();
     gate_BankButtonsRouteTheStrips();
     gate_AceStudioStems();

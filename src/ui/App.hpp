@@ -41,6 +41,8 @@ public:
 private:
     void drawDevicePanel();   // the Audio Device picker window
     void drawPluginPicker();  // the VST3 plugin list for a Track Inspector slot
+    void drawLyricEditor(int winW, int winH);   // ACE-Step LYRIC SCRIPT EDITOR typing box
+    void applyHemStyle();     // HEM colours + Rajdhani font for the pop-up windows
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

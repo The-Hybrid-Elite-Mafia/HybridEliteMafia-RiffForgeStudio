@@ -47,6 +47,18 @@ const std::vector<float>& FaceFeed::peaksOf(const std::vector<float>& mono, std:
     return peakCache_.emplace(key, std::move(p)).first->second;
 }
 
+void FaceFeed::scrollBars(int bars) noexcept {
+    s_.viewStartBar = std::max(0, s_.viewStartBar + bars);
+}
+
+void FaceFeed::zoom(int dir) noexcept {
+    static constexpr int kSteps[] = {4, 8, 13, 16, 26, 32, 52, 64, 104, 128};
+    int i = 0;
+    while (i < 9 && kSteps[i] < s_.viewBars) ++i;
+    i = std::clamp(i + (dir > 0 ? -1 : 1), 0, 9);
+    s_.viewBars = kSteps[i];
+}
+
 void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt) {
     FaceState& s = s_;
     s.tab = tab;
@@ -80,7 +92,15 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
 
     // ---- tracks (Tab 1 lanes, Tab 2 names)
     auto& tl = glue.timeline();
-    const double viewSamples = beatSamples * std::max(1, s.tsNum) * s.viewBars;
+    const double barSamples  = beatSamples * std::max(1, s.tsNum);
+    const double viewSamples = barSamples * s.viewBars;
+    // Page the view along with the playhead while playing.
+    if (s.playing) {
+        const int playBar = static_cast<int>(pos / barSamples);
+        if (playBar < s.viewStartBar || playBar >= s.viewStartBar + s.viewBars)
+            s.viewStartBar = (playBar / s.viewBars) * s.viewBars;
+    }
+    const double viewStart = barSamples * s.viewStartBar;
     s.tracks.clear();
     for (int i = 0; i < std::min(tl.numTracks(), layout::kArrTrackRows); ++i) {
         const auto& t = tl.track(i);
@@ -90,18 +110,29 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
             if (!c.source || c.source->channels.empty()) continue;
             const auto& pl = c.clip.placement();
             FaceState::Clip fc;
-            fc.start = static_cast<double>(pl.timelineStartSamples) / viewSamples;
-            fc.end   = static_cast<double>(pl.timelineStartSamples + pl.lengthSamples) / viewSamples;
-            if (fc.start >= 1.0) continue;
-            const int bins = std::clamp(static_cast<int>((std::min(fc.end, 1.0) - fc.start) * 250.0), 8, 250);
-            fc.peaks = peaksOf(c.source->channels[0], static_cast<std::size_t>(std::max<std::int64_t>(0, pl.sourceOffsetSamples)),
-                               static_cast<std::size_t>(std::max<std::int64_t>(0, pl.lengthSamples)), bins);
+            const double c0 = static_cast<double>(pl.timelineStartSamples);
+            const double c1 = c0 + static_cast<double>(pl.lengthSamples);
+            fc.start = (c0 - viewStart) / viewSamples;
+            fc.end   = (c1 - viewStart) / viewSamples;
+            if (fc.start >= 1.0 || fc.end <= 0.0) continue;
+            // Only the part of the clip inside the view: its own waveform.
+            const double v0 = std::max(c0, viewStart), v1 = std::min(c1, viewStart + viewSamples);
+            const auto srcOff = static_cast<std::size_t>(std::max<std::int64_t>(0, pl.sourceOffsetSamples)) +
+                                static_cast<std::size_t>(v0 - c0);
+            const auto srcLen = static_cast<std::size_t>(std::max(0.0, v1 - v0));
+            fc.start = std::max(0.0, fc.start);
+            fc.end   = std::min(1.0, fc.end);
+            const int bins = std::clamp(static_cast<int>((fc.end - fc.start) * 250.0), 8, 250);
+            fc.peaks = peaksOf(c.source->channels[0], srcOff, srcLen, bins);
             row.clips.push_back(std::move(fc));
         }
         s.tracks.push_back(std::move(row));
     }
     s.selectedTrack = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Session_SelectedTrack))), 0, kMixerChannels - 1);
-    s.playhead = (s.playing || pos > 0) ? std::fmod(pos, viewSamples) / viewSamples : -1.0;
+    {
+        const double ph = (pos - viewStart) / viewSamples;
+        s.playhead = ((s.playing || pos > 0) && ph >= 0.0 && ph <= 1.0) ? ph : -1.0;
+    }
 
     s.riffPeaks.clear();
     s.inputName.clear();
@@ -151,8 +182,10 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
     auto& fb = glue.forgeBench();
     s.rootText.clear();
     s.forgePeaks.clear();
+    s.forgeKeys = std::lround(bus.get(ParamId::Phys_Mode)) == 3;
     for (int i = 0; i < 4; ++i) {
         s.layerLoaded[static_cast<std::size_t>(i)] = fb.hasLayer(i);
+        s.layerNames[static_cast<std::size_t>(i)] = fb.hasLayer(i) ? glue.forgeLayerNames()[static_cast<std::size_t>(i)] : std::string();
         if (s.rootText.empty() && fb.rootHz(i) > 0.0f) s.rootText = "ROOT: " + noteName(fb.rootHz(i));
         if (s.forgePeaks.empty() && fb.hasLayer(i)) {
             const auto& raw = fb.rawLayer(i);
@@ -185,8 +218,31 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
             stem.state == hem::ai::AceJobs::State::Ready   ? 2 :
             stem.state == hem::ai::AceJobs::State::Failed  ? 3 : 0;
     }
-    if (s.lyrics.empty())
-        s.lyrics = {{"Intro - Solo Banjo Riff", ""}, {"Verse 1", ""}, {"Hook / Chorus", ""}, {"Verse 2", ""}, {"Outro", ""}};
+    // The lyric script, split into its bracketed sections for drawing.
+    s.lyrics.clear();
+    {
+        std::string head, body;
+        bool open = false;
+        std::size_t a = 0;
+        const std::string& txt = glue.aceLyrics();
+        while (a <= txt.size()) {
+            std::size_t b = txt.find('\n', a);
+            if (b == std::string::npos) b = txt.size();
+            std::string line = txt.substr(a, b - a);
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            if (line.size() >= 2 && line.front() == '[' && line.back() == ']') {
+                if (open) s.lyrics.push_back({head, body});
+                head = line.substr(1, line.size() - 2);
+                body.clear();
+                open = true;
+            } else if (!line.empty()) {
+                if (!open) { head = "Verse 1"; open = true; }
+                body += (body.empty() ? "" : " / ") + line;
+            }
+            a = b + 1;
+        }
+        if (open) s.lyrics.push_back({head, body});
+    }
 }
 
 } // namespace hem::ui

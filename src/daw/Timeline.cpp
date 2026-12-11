@@ -1,6 +1,7 @@
 #include "daw/Timeline.hpp"
 #include "dsp/Resampler.hpp"
 #include "project/WavIo.hpp"
+#include "project/AudioFileRead.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -33,7 +34,7 @@ int Timeline::addTrack(std::string name) {
 bool Timeline::importWav(int trackIdx, const std::string& wavPath,
                          std::int64_t startSample, float clipGain) {
     if (trackIdx < 0 || trackIdx >= numTracks()) return false;
-    auto buf = hem::project::readWav(wavPath);
+    auto buf = hem::project::readAudioFile(wavPath);
     if (buf.numFrames() == 0) return false;
 
     auto src = std::make_shared<SourceBuffer>();

@@ -79,6 +79,11 @@ public:
     ReleaseTaskResponse  postReleaseTask(const ReleaseTaskRequest& req);
     QueryResultResponse  pollQueryResult(const std::string& taskId);
 
+    // Is anything answering HTTP at host:port? (Any status code counts: the
+    // ACE-Step server is up, whatever it says about "/".) Blocks until the
+    // connection is made or refused -- call it off the UI thread.
+    bool isServerUp();
+
     // Download audio bytes via GET /v1/audio?path=<serverPath>.
     std::vector<std::uint8_t> downloadAudio(const std::string& serverPath);
 

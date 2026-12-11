@@ -1,6 +1,9 @@
 #include "ui/EngineGlue.hpp"
 
 #include "core/DbHelpers.hpp"
+#include "dsp/Resampler.hpp"
+
+#include <cstdio>
 
 #include <algorithm>
 #include <chrono>
@@ -268,7 +271,28 @@ void EngineGlue::settleForge(const ParamBus& bus) {
     forge_.settle(forgeBuildSettings(bus), forgeCell_);
 }
 
+const char* EngineGlue::defaultAceLyrics() noexcept {
+    return "[Intro - Solo Banjo Riff]\n\n[Verse 1]\n\n[Hook / Chorus]\n\n[Verse 2]\n\n[Outro]\n";
+}
+
+void EngineGlue::loadForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name) {
+    if (slot < 0 || slot > 3 || mono.empty()) return;
+    if (fileRate > 0 && static_cast<double>(fileRate) != sr_) {
+        std::vector<std::vector<float>> ch{std::move(mono)};
+        ch = hem::dsp::resampleChannels(std::move(ch), fileRate, static_cast<int>(sr_));
+        mono = std::move(ch[0]);
+    }
+    const double secs = static_cast<double>(mono.size()) / sr_;
+    forge_.setLayer(slot, std::move(mono));
+    forgeLayerNames_[static_cast<std::size_t>(slot)] = name;
+    forgeUseNext_ = true;
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "[FORGE] Layer %d: %s (%.1f s). Building...", slot + 1, name.c_str(), secs);
+    status_ = buf;
+}
+
 void EngineGlue::resetForge() {
+    forgeLayerNames_ = {};
     forge_.clear();
     forgeListening_.store(false, std::memory_order_relaxed);
     forgeCell_.publish(std::make_unique<const hem::instruments::ForgedPatch>());
@@ -279,7 +303,11 @@ void EngineGlue::syncForge(ParamBus& bus) {
         bus.set(ParamId::Phys_Mode, 3.0f);
         physMode_.store(3, std::memory_order_relaxed);
     };
-    // Layer buttons: load what track 1 plays into that slot.
+    // A layer loaded from a file (loadForgeLayer) puts the keys on it too.
+    if (forgeUseNext_) { forgeUseNext_ = false; useForge(); }
+    // Layer buttons: load what track 1 plays into that slot. (In the app
+    // window the LAYER buttons open a file picker first; this is what a
+    // press does with no window -- tests -- or when the picker is skipped.)
     const ParamId layerBtn[4] = {ParamId::OneNote_Layer1, ParamId::OneNote_Layer2,
                                  ParamId::OneNote_Layer3, ParamId::OneNote_Layer4};
     for (int i = 0; i < 4; ++i) {
@@ -291,6 +319,7 @@ void EngineGlue::syncForge(ParamBus& bus) {
         }
         const double secs = static_cast<double>(mono.size()) / sr_;
         forge_.setLayer(i, std::move(mono));
+        forgeLayerNames_[static_cast<std::size_t>(i)] = "track 1";
         useForge();
         char buf[96];
         std::snprintf(buf, sizeof buf, "[FORGE] Layer %d loaded from track 1 (%.1f s). Building...", i + 1, secs);
@@ -319,6 +348,7 @@ void EngineGlue::syncForge(ParamBus& bus) {
         const int slot = forge_.nextSlot();
         const double secs = static_cast<double>(note.size()) / sr_;
         forge_.setLayer(slot, std::move(note));
+        forgeLayerNames_[static_cast<std::size_t>(slot)] = "recorded note";
         forgeListening_.store(false, std::memory_order_relaxed);
         bus.set(ParamId::OneNote_RecordInput, 0.0f);   // the button lets go by itself
         useForge();

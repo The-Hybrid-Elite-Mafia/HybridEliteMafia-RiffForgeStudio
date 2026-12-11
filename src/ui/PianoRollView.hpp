@@ -25,7 +25,7 @@ public:
     static constexpr int kGridY   = 652;
     static constexpr int kGridW   = 1520;
     static constexpr int kRows    = 24;
-    static constexpr int kRowH    = 10;
+    static constexpr int kRowH    = 9;    // 24 rows end above the plate's VELOCITY / CC LANES label
     static constexpr int kGridH   = kRows * kRowH;
     static constexpr int kStepTicks = hem::midi::kTicksPerQuarter / 4;   // 1/16
 
@@ -58,8 +58,11 @@ public:
     }
 
     // Draw the grid, the notes and the playhead on top of the tab's list.
+    // With a renderer, every C key is labelled (C3, C4 ...) and the octave
+    // scroll hint is shown.
     void appendDrawOps(const std::vector<hem::midi::Note>& notes, int loopTicks,
-                       double playheadTick, std::vector<DrawOp>& out) const;
+                       double playheadTick, std::vector<DrawOp>& out,
+                       const Renderer* rd = nullptr) const;
 
 private:
     int  noteAt(const std::vector<hem::midi::Note>& notes, int pitch, int tick) const noexcept;

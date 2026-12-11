@@ -12,6 +12,10 @@
 #include "audio/DeviceManager.hpp"
 #include "project/ProjectCommands.hpp"
 #include "project/PluginSlots.hpp"
+#include "project/FileDialogs.hpp"
+#include "project/AudioFileRead.hpp"
+#include "ai/AceStepLocalBridge.hpp"
+#include "ui/FaceLayout.hpp"
 #include "vst/Vst3Plugin.hpp"
 #include "vst/Vst3Scanner.hpp"
 
@@ -76,6 +80,14 @@ struct App::Impl {
     int                         pickSel     = -1;
     std::future<hem::vst::ScanReport>   scanJob;
     std::optional<hem::vst::ScanReport> scan;
+
+    // Is the local ACE-Step server answering? Checked in the background
+    // every few seconds so the ACE light tells the truth.
+    std::future<bool>           aceProbe;
+    std::chrono::steady_clock::time_point aceProbeAt{};
+    int                         aceOnline = 0;
+    // The lyric typing box's text buffer (ImGui edits it in place).
+    std::vector<char>           lyricBuf;
 };
 
 namespace {
@@ -136,6 +148,9 @@ bool App::init() {
     if (!impl_->window) { glfwTerminate(); return false; }
     glfwMakeContextCurrent(impl_->window);
     glfwSwapInterval(1);
+    // A quick tap (press and release between two frames) still counts as a
+    // click: GLFW keeps the press until the next poll reads it.
+    glfwSetInputMode(impl_->window, GLFW_STICKY_MOUSE_BUTTONS, GLFW_TRUE);
 
     // Installed before ImGui's backend, which chains to it.
     glfwSetWindowUserPointer(impl_->window, impl_.get());
@@ -148,6 +163,7 @@ bool App::init() {
     ImGui::CreateContext();
     ImGui_ImplGlfw_InitForOpenGL(impl_->window, true);
     ImGui_ImplOpenGL3_Init("#version 150");
+    applyHemStyle();
 
     impl_->glue      = std::make_unique<hem::ui::EngineGlue>(48000.0);
     impl_->renderer  = std::make_unique<hem::ui::Renderer>(facesDir_);
@@ -185,13 +201,89 @@ bool App::init() {
     return true;
 }
 
+void App::applyHemStyle() {
+    ImGuiIO& io = ImGui::GetIO();
+    const std::filesystem::path ttf = std::filesystem::path(facesDir_) / "font" / "Rajdhani-Bold.ttf";
+    std::error_code ec;
+    if (std::filesystem::exists(ttf, ec))
+        io.Fonts->AddFontFromFileTTF(ttf.string().c_str(), 22.0f);
+    ImGuiStyle& st = ImGui::GetStyle();
+    st.WindowRounding = 8.0f; st.FrameRounding = 5.0f; st.ChildRounding = 6.0f;
+    st.WindowBorderSize = 2.0f; st.FrameBorderSize = 1.0f;
+    st.WindowPadding = ImVec2(14, 12); st.ItemSpacing = ImVec2(10, 8); st.FramePadding = ImVec2(12, 6);
+    auto c = [](int r, int g, int b, float a = 1.0f) {
+        return ImVec4(static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f, static_cast<float>(b) / 255.0f, a);
+    };
+    ImVec4* col = st.Colors;
+    col[ImGuiCol_WindowBg]         = c(0x0B, 0x0D, 0x10, 0.97f);   // smoked obsidian
+    col[ImGuiCol_ChildBg]          = c(0x11, 0x14, 0x19);
+    col[ImGuiCol_PopupBg]          = c(0x16, 0x1A, 0x20);
+    col[ImGuiCol_Border]           = c(0x2A, 0x30, 0x3C);           // titanium
+    col[ImGuiCol_TitleBg]          = c(0x16, 0x1A, 0x20);           // gunmetal
+    col[ImGuiCol_TitleBgActive]    = c(0x1C, 0x22, 0x2A);
+    col[ImGuiCol_TitleBgCollapsed] = c(0x16, 0x1A, 0x20);
+    col[ImGuiCol_Text]             = c(0xE6, 0xEA, 0xF0);
+    col[ImGuiCol_TextDisabled]     = c(0x6A, 0x74, 0x84);
+    col[ImGuiCol_FrameBg]          = c(0x16, 0x1A, 0x20);
+    col[ImGuiCol_FrameBgHovered]   = c(0x20, 0x26, 0x30);
+    col[ImGuiCol_FrameBgActive]    = c(0x24, 0x2C, 0x38);
+    col[ImGuiCol_Button]           = c(0x1C, 0x22, 0x2A);
+    col[ImGuiCol_ButtonHovered]    = c(0x00, 0x5A, 0x62);
+    col[ImGuiCol_ButtonActive]     = c(0x00, 0xA8, 0xB4);
+    col[ImGuiCol_Header]           = c(0x00, 0x4A, 0x52);
+    col[ImGuiCol_HeaderHovered]    = c(0x00, 0x6A, 0x74);
+    col[ImGuiCol_HeaderActive]     = c(0x00, 0xF0, 0xFF, 0.55f);   // neon cyan
+    col[ImGuiCol_ScrollbarBg]      = c(0x0B, 0x0D, 0x10);
+    col[ImGuiCol_ScrollbarGrab]    = c(0x2A, 0x30, 0x3C);
+    col[ImGuiCol_ScrollbarGrabHovered] = c(0x00, 0x6A, 0x74);
+    col[ImGuiCol_ScrollbarGrabActive]  = c(0x00, 0xF0, 0xFF);
+    col[ImGuiCol_Separator]        = c(0x2A, 0x30, 0x3C);
+    col[ImGuiCol_CheckMark]        = c(0x00, 0xF0, 0xFF);
+    col[ImGuiCol_TextSelectedBg]   = c(0xFF, 0x8C, 0x00, 0.45f);   // amber
+}
+
+void App::drawLyricEditor(int winW, int winH) {
+    // A borderless typing box exactly over the plate's LYRIC SCRIPT EDITOR.
+    const Rect& lb = hem::ui::layout::kAceLyrics;
+    const float sx = static_cast<float>(winW) / static_cast<float>(hem::ui::kCanvasWidth);
+    const float sy = static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight);
+    std::string& text = impl_->glue->aceLyrics();
+    if (impl_->lyricBuf.size() < text.size() + 4096) impl_->lyricBuf.resize(text.size() + 4096);
+    if (!ImGui::IsAnyItemActive() || impl_->lyricBuf[0] == '\0') {
+        std::copy(text.begin(), text.end(), impl_->lyricBuf.begin());
+        impl_->lyricBuf[text.size()] = '\0';
+    }
+    ImGui::SetNextWindowPos(ImVec2((static_cast<float>(lb.x) + 6.0f) * sx, (static_cast<float>(lb.y) + 6.0f) * sy));
+    ImGui::SetNextWindowSize(ImVec2((static_cast<float>(lb.w) - 12.0f) * sx, (static_cast<float>(lb.h) - 12.0f) * sy));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.70f, 0.25f, 1.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::Begin("##lyrics", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground);
+    ImGui::SetWindowFontScale(0.78f);
+    if (ImGui::InputTextMultiline("##lyrictext", impl_->lyricBuf.data(), impl_->lyricBuf.size(),
+                                  ImVec2(-1.0f, -1.0f), ImGuiInputTextFlags_AllowTabInput)) {
+        text.assign(impl_->lyricBuf.data());
+        if (impl_->lyricBuf.size() < text.size() + 1024) impl_->lyricBuf.resize(text.size() + 4096);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(4);
+}
+
 void App::drawPluginPicker() {
-    ImGui::SetNextWindowSize(ImVec2(560, 460), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(120, 120), ImGuiCond_FirstUseEver);
+    // Centred, sized to the window, in the HEM colours.
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize(ImVec2(std::max(420.0f, disp.x * 0.42f), std::max(380.0f, disp.y * 0.72f)), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowFocus();
     char title[96];
-    std::snprintf(title, sizeof title, "Plugin for track %d, slot %d###vst3picker",
+    std::snprintf(title, sizeof title, "HEM PLUGIN RACK  -  track %d, insert slot %d###vst3picker",
                   impl_->pickChannel + 1, impl_->pickSlot + 1);
-    if (!ImGui::Begin(title, &impl_->pickerOpen)) { ImGui::End(); return; }
+    if (!ImGui::Begin(title, &impl_->pickerOpen, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
+
     if (impl_->scanJob.valid()) {
         ImGui::TextUnformatted("Looking through your VST3 folders...");
         ImGui::TextUnformatted("(the first time can take a minute; after that it is instant)");
@@ -287,6 +379,44 @@ int App::run() {
     while (!quit_ && !glfwWindowShouldClose(impl_->window)) {
         glfwPollEvents();
 
+        // Instrument Forge LAYER buttons: pick a sound file (WAV, MP3,
+        // FLAC) for that layer. Cancel leaves the layer as it was.
+        {
+            const hem::ui::ParamId layerBtn[4] = {hem::ui::ParamId::OneNote_Layer1, hem::ui::ParamId::OneNote_Layer2,
+                                                  hem::ui::ParamId::OneNote_Layer3, hem::ui::ParamId::OneNote_Layer4};
+            for (int i = 0; i < 4; ++i) {
+                if (!impl_->bus.consume(layerBtn[i])) continue;
+                const auto file = hem::project::pickAudioFile("Sound for forger layer " + std::to_string(i + 1) +
+                                                              " (one note works best)");
+                if (!file) { impl_->statusLine = "[FORGE] Layer " + std::to_string(i + 1) + ": no file chosen."; continue; }
+                std::string why;
+                auto wav = hem::project::readAudioFile(*file, &why);
+                if (wav.numFrames() == 0) { impl_->statusLine = "[FORGE] Could not read " + *file + ": " + why; continue; }
+                std::vector<float> mono(static_cast<std::size_t>(wav.numFrames()), 0.0f);
+                const float inv = 1.0f / static_cast<float>(wav.numChannels);
+                for (const auto& ch : wav.channels)
+                    for (std::size_t f = 0; f < mono.size() && f < ch.size(); ++f) mono[f] += ch[f] * inv;
+                impl_->glue->loadForgeLayer(i, std::move(mono), wav.sampleRate,
+                                            std::filesystem::path(*file).filename().string());
+            }
+        }
+
+        // ACE-Step server check, every 4 s in the background.
+        {
+            const auto now = std::chrono::steady_clock::now();
+            if (impl_->aceProbe.valid() &&
+                impl_->aceProbe.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                impl_->aceOnline = impl_->aceProbe.get() ? 1 : 2;
+            if (!impl_->aceProbe.valid() && now - impl_->aceProbeAt > std::chrono::seconds(4)) {
+                impl_->aceProbeAt = now;
+                impl_->aceProbe = std::async(std::launch::async, [] {
+                    hem::ai::AceStepLocalBridge b;
+                    b.setServer("127.0.0.1", 8001);
+                    return b.isServerUp();
+                });
+            }
+        }
+
         // UI-side sync
         impl_->glue->sync(impl_->bus);
 
@@ -355,11 +485,13 @@ int App::run() {
                 (impl_->glue->sampleRate() * 60.0 / bpm / hem::midi::kTicksPerQuarter);
             impl_->roll.appendDrawOps(impl_->glue->pianoRoll(), impl_->glue->rollLoopTicks(),
                                       tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,
-                                      impl_->ops);
+                                      impl_->ops, impl_->renderer.get());
         }
         // The live faceplate: tab labels, readouts, meters, lanes, names.
         impl_->face.update(*impl_->glue, impl_->bus, impl_->currentTab,
                            impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
+        impl_->face.state().aceOnline  = impl_->aceOnline;
+        impl_->face.state().lyricsLive = true;
         hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
         if (impl_->useGpu) {
             // GPU: the graphics card assembles the picture from art it
@@ -387,10 +519,14 @@ int App::run() {
         glfwGetCursorPos(impl_->window, &mx, &my);
         int winW, winH;
         glfwGetFramebufferSize(impl_->window, &winW, &winH);
+        // The cursor is in window coordinates (not framebuffer pixels, which
+        // differ on a scaled display): map through the window size.
+        int scrW = 0, scrH = 0;
+        glfwGetWindowSize(impl_->window, &scrW, &scrH);
         const double cx = mx * static_cast<double>(hem::ui::kCanvasWidth) /
-                           static_cast<double>(winW ? winW : 1);
+                           static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
         const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
-                           static_cast<double>(winH ? winH : 1);
+                           static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
         bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
         bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
         hem::ui::PointerMods mods;
@@ -439,6 +575,8 @@ int App::run() {
                 const int row = hem::ui::trackRowHit(ix, iy);
                 if (row < impl_->glue->timeline().numTracks())
                     impl_->bus.set(hem::ui::ParamId::Session_SelectedTrack, static_cast<float>(row));
+            } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::zoomButtonHit(ix, iy) >= 0) {
+                impl_->face.zoom(hem::ui::zoomButtonHit(ix, iy) == 1 ? 1 : -1);
             } else if (impl_->currentTab == hem::ui::Tab::ConsoleMixer && hem::ui::bankArrowHit(ix, iy) >= 0) {
                 const int b = static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Mixer_BankSelect)));
                 const int nb = std::clamp(b + (hem::ui::bankArrowHit(ix, iy) == 0 ? -1 : 1), 0, hem::ui::kMixerBanks - 1);
@@ -473,6 +611,12 @@ int App::run() {
         // Right-click resets a knob/fader/slider to its default.
         if (rdown && !impl_->prevRightDown)
             impl_->input.resetToDefault(impl_->currentTab, cx, cy);
+        // Wheel over the Arrange timeline scrolls it a bar per notch.
+        if (impl_->scrollNotches != 0.0 && impl_->currentTab == hem::ui::Tab::ArrangeRiffLab &&
+            hem::ui::arrangeLanesHit(static_cast<int>(cx), static_cast<int>(cy))) {
+            impl_->face.scrollBars(impl_->scrollNotches > 0 ? -1 : 1);
+            impl_->scrollNotches = 0.0;
+        }
         if (impl_->scrollNotches != 0.0 && onRoll) {
             impl_->roll.wheel(impl_->scrollNotches);
             impl_->scrollNotches = 0.0;
@@ -488,6 +632,9 @@ int App::run() {
         // plus a thin status strip overlay.
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
+        // Pop-up text follows the window size like the faceplate does.
+        ImGui::GetIO().FontGlobalScale =
+            std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
         ImGui::NewFrame();
 
         ImGui::SetNextWindowPos(ImVec2(0, 0));
@@ -507,11 +654,13 @@ int App::run() {
             drawDevicePanel();
         if (impl_->pickerOpen)
             drawPluginPicker();
+        if (impl_->currentTab == hem::ui::Tab::AceStepStudio)
+            drawLyricEditor(winW, winH);
 
         // Status strip.
         if (!impl_->statusLine.empty()) {
             ImGui::SetNextWindowPos(
-                ImVec2(10.0f, static_cast<float>(winH) - 40.0f));
+                ImVec2(10.0f, static_cast<float>(winH) - 40.0f * ImGui::GetIO().FontGlobalScale - 6.0f));
             ImGui::SetNextWindowBgAlpha(0.6f);
             ImGui::Begin("Status", nullptr,
                          ImGuiWindowFlags_NoTitleBar |

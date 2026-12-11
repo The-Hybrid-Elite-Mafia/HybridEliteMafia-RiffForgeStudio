@@ -287,9 +287,28 @@ void gate_Sends() {
           "open=" + std::to_string(revTail) + " returnMuted=" + std::to_string(revMutedTail));
 }
 
+// The faceplate meters: a playing clip lifts its strip meter AND the master
+// L/R meters (they feed the master VUs, the OUTPUT ladder and the bottom VU).
+void gate_Meters() {
+    auto g = silentBeatGlue();
+    addSine(*g, 440.0, 0.3f, 1.0);
+    auto& m = g->meters();
+    (void)hem::ui::EngineGlue::LevelMeters::take(m.masterL);
+    (void)hem::ui::EngineGlue::LevelMeters::take(m.masterR);
+    (void)hem::ui::EngineGlue::LevelMeters::take(m.strip[0]);
+    (void)render(*g, nullptr, kSr / 2);
+    const float st = hem::ui::EngineGlue::LevelMeters::take(m.strip[0]);
+    const float ml = hem::ui::EngineGlue::LevelMeters::take(m.masterL);
+    const float mr = hem::ui::EngineGlue::LevelMeters::take(m.masterR);
+    check(st > 0.05f && ml > 0.05f && mr > 0.05f,
+          "Meters: a playing clip moves its strip meter and the master L/R meters",
+          "strip=" + std::to_string(st) + " masterL=" + std::to_string(ml) + " masterR=" + std::to_string(mr));
+}
+
 } // namespace
 
 void runMixerGates() {
+    gate_Meters();
     gate_EqBand("Mixer channel: EqLf +12 dB lifts a 120 Hz tone on that channel",
                 MixerField::EqLf, 120.0);
     gate_EqBand("Mixer channel: EqLmf +12 dB lifts a 500 Hz tone on that channel",

@@ -101,7 +101,8 @@ void PianoRollEditor::move(EngineGlue& glue, double x, double y) {
 }
 
 void PianoRollEditor::appendDrawOps(const std::vector<hem::midi::Note>& notes, int loopTicks,
-                                    double playheadTick, std::vector<DrawOp>& out) const {
+                                    double playheadTick, std::vector<DrawOp>& out,
+                                    const Renderer* rd) const {
     loopTicks = std::max(kStepTicks * 32, loopTicks);
     auto fill = [&](int x, int y, int w, int h, Rgba8 c) {
         DrawOp op; op.type = DrawOp::Type::FillRect; op.rect = {x, y, w, h}; op.color = c; out.push_back(op);
@@ -148,6 +149,16 @@ void PianoRollEditor::appendDrawOps(const std::vector<hem::midi::Note>& notes, i
         fill(x, kGridY, 2, kGridH, Rgba8{0xFF, 0x8C, 0x00, 0xFF});
     }
     stroke(kGridX - 1, kGridY - 1, kGridW + 2, kGridH + 2, Rgba8{0x2A, 0x30, 0x3C, 0xFF});
+    if (rd) {
+        for (int r = 0; r < kRows; ++r) {
+            const int pitch = lowPitch_ + (kRows - 1 - r);
+            if (pitch % 12 != 0) continue;
+            rd->text(out, "C" + std::to_string(pitch / 12 - 1), kKeyColX + 14, kGridY + r * kRowH - 1, 10,
+                     Rgba8{0x0B, 0x0D, 0x10, 0xFF}, Align::Left);
+        }
+        rd->text(out, "SCROLL WHEEL: OCTAVE UP / DOWN", kGridX + kGridW, kGridY + kGridH + 4, 10,
+                 Rgba8{0x6A, 0x74, 0x84, 0xFF}, Align::Right);
+    }
 }
 
 } // namespace hem::ui

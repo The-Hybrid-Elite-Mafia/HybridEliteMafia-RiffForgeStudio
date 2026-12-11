@@ -14,6 +14,7 @@
 #include "project/HemProject.hpp"
 #include "project/PluginSlots.hpp"
 #include "project/WavIo.hpp"
+#include "project/AudioFileRead.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
@@ -112,6 +113,8 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
         if (pid == hem::ui::ParamId::Phys_Mode && v >= 2.5f) continue;   // forged layers are not in the file
         p.params.push_back({id, v});
     }
+    p.aceLyrics    = glue.aceLyrics();
+    p.hasAceLyrics = true;
     // The piano roll travels as a MIDI clip (not tied to a track).
     if (!glue.pianoRoll().empty()) {
         hem::midi::MidiFile mf;
@@ -147,7 +150,7 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         const std::string path = stored.is_absolute()
             ? stored.string()
             : (std::filesystem::path(projFileDir) / stored).string();
-        auto wav = readWav(path);
+        auto wav = readAudioFile(path);
         if (wav.numFrames() == 0) continue;
         auto src = std::make_shared<hem::SourceBuffer>();
         src->sampleRate  = fresh.sampleRate();
@@ -321,6 +324,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.resetForge();
         glue.setPianoRoll({});
         clearPluginSlots(glue);
+        glue.aceLyrics() = hem::ui::EngineGlue::defaultAceLyrics();
         bus.resetToDefaults();
         return "[FILE] New project (removed " + std::to_string(tracks) +
                " track(s), controls back to defaults).";
@@ -362,6 +366,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
             const auto pid = static_cast<hem::ui::ParamId>(id);
             if (isSavedSetting(pid) && std::isfinite(v)) bus.set(pid, v);
         }
+        if (p.hasAceLyrics) glue.aceLyrics() = p.aceLyrics;
         const std::string plugs = restorePluginSlots(glue, p);
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
@@ -393,7 +398,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         if (files.empty())
             return "[FILE] Import: no files chosen.";
         auto& tl = glue.timeline();
-        int imported = 0, midi = 0;
+        int imported = 0, midi = 0, failed = 0;
         for (const auto& f : files) {
             const std::filesystem::path fp(f);
             std::string ext = fp.extension().string();
@@ -407,13 +412,23 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                 }
                 continue;
             }
-            if (ext != ".wav") continue;
+            if (!isImportableAudio(f)) continue;
+            // Decode first, so a file that can't be read leaves no empty track.
+            WavBuffer wav = readAudioFile(f);
+            if (wav.numFrames() == 0) { ++failed; continue; }
             const int idx = tl.addTrack(fp.stem().string());
             if (idx < 0) break;
-            if (tl.importWav(idx, f, 0)) ++imported;
+            auto src = std::make_shared<hem::SourceBuffer>();
+            src->sampleRate  = tl.sampleRate();
+            src->numChannels = wav.numChannels;
+            src->channels    = hem::dsp::resampleChannels(std::move(wav.channels), wav.sampleRate, tl.sampleRate());
+            hem::ClipPlacement pl;
+            pl.lengthSamples = src->frames();
+            if (tl.addClipToTrack(idx, std::move(src), pl, fp.filename().string())) ++imported;
         }
         std::string msg = "[FILE] Imported " + std::to_string(imported) +
-                          " WAV(s) of " + std::to_string(files.size()) + " chosen.";
+                          " song/stem file(s) of " + std::to_string(files.size()) + " chosen.";
+        if (failed > 0) msg += " " + std::to_string(failed) + " could not be read.";
         if (midi > 0) msg += " MIDI -> piano roll.";
         return msg;
     }
@@ -454,6 +469,55 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
     return {};
 }
 
+hem::ai::LyricScript parseLyricScript(const std::string& text) {
+    hem::ai::LyricScript out;
+    auto trim = [](std::string v) {
+        const auto a = v.find_first_not_of(" \t\r");
+        if (a == std::string::npos) return std::string();
+        const auto b = v.find_last_not_of(" \t\r");
+        return v.substr(a, b - a + 1);
+    };
+    // HEM vocal rule: no parenthetical echoes -- "(yeah)" style asides go.
+    auto noEchoes = [](const std::string& v) {
+        std::string r;
+        int depth = 0;
+        for (char c : v) {
+            if (c == '(') { ++depth; continue; }
+            if (c == ')') { if (depth > 0) --depth; continue; }
+            if (depth == 0) r += c;
+        }
+        return r;
+    };
+    std::string header, body;
+    bool open = false;
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        const std::string t = trim(line);
+        if (t.size() >= 2 && t.front() == '[' && t.back() == ']') {
+            if (open) out.addSection(header, trim(body));
+            header = trim(t.substr(1, t.size() - 2));
+            body.clear();
+            open = true;
+            continue;
+        }
+        const std::string words = trim(noEchoes(t));
+        if (words.empty()) continue;
+        if (!open) { header = "Verse 1"; open = true; }
+        if (!body.empty()) body += "\n";
+        body += words;
+    }
+    if (open) out.addSection(header, trim(body));
+    if (out.sections.empty()) {
+        out.addSection("Intro - Solo Banjo Riff", "");
+        out.addSection("Verse 1", "");
+        out.addSection("Hook / Chorus", "");
+        out.addSection("Verse 2", "");
+        out.addSection("Outro", "");
+    }
+    return out;
+}
+
 hem::ai::ReleaseTaskRequest buildAceReleaseRequest(hem::ui::EngineGlue& glue,
                                                    hem::ui::ParamBus&   bus,
                                                    std::vector<std::uint8_t> srcWav) {
@@ -468,13 +532,8 @@ hem::ai::ReleaseTaskRequest buildAceReleaseRequest(hem::ui::EngineGlue& glue,
     req.audioCoverStrength = std::clamp(bus.get(hem::ui::ParamId::Ace_AudioCoverStrength), 0.0f, 1.0f) *
                              std::clamp(bus.get(hem::ui::ParamId::Ace_AudioInfluence), 0.0f, 1.0f);
     req.taskType           = srcWav.empty() ? "text2music" : "cover";
-    // HEM-structured lyric skeleton (bracketed sections ACE-Step expects).
-    req.lyrics.clear();
-    req.lyrics.addSection("Intro - Solo Banjo Riff", "");
-    req.lyrics.addSection("Verse 1", "");
-    req.lyrics.addSection("Hook / Chorus", "");
-    req.lyrics.addSection("Verse 2", "");
-    req.lyrics.addSection("Outro", "");
+    // The LYRIC SCRIPT EDITOR's text, as bracketed sections.
+    req.lyrics = parseLyricScript(glue.aceLyrics());
     req.srcAudioWavBytes = std::move(srcWav);
     return req;
 }

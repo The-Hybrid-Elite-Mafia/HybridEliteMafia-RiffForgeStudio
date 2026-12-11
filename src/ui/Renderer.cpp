@@ -98,10 +98,14 @@ bool startsWith(std::string_view s, std::string_view p) { return s.substr(0, p.s
 
 // How a skinned control is drawn (decided the same way when the art is
 // prepared and when a frame is built).
-enum class Look { None, Knob, ValueBox, Wheel, FaderCap, Slider, Pad, WhiteKey, BlackKey, Button };
+enum class Look { None, Knob, ValueBox, Wheel, FaderCap, Slider, Switch, Pad, WhiteKey, BlackKey, Button };
 
 Look lookOf(const ControlDecl& c) {
     if (c.skin.empty()) return Look::None;
+    // An on/off switch drawn as a little slider: track + cap at either end.
+    if (controlKind(c) == ControlKind::Toggle && c.skin.size() > 5 &&
+        c.skin.substr(c.skin.size() - 5) == "/mini")
+        return Look::Switch;
     switch (controlKind(c)) {
         // A knob drawn as a recessed box showing its value as text
         // (QUANTIZE 85%, RR 2, MONO/POLY); dragged up/down like a knob.
@@ -192,7 +196,8 @@ Rect Renderer::artBounds(const ControlDecl& c) noexcept {
             if (!c.label.empty()) grow(20, 0, 20, 0);
             break;
         }
-        case Look::Slider:   grow(0, c.label.empty() ? 3 : 16, 0, 3); break;
+        case Look::Slider:
+        case Look::Switch:   grow(0, c.label.empty() ? 3 : 16, 0, 3); break;
         case Look::FaderCap: grow(0, 28, 0, 28); break;
         case Look::None:
             if (controlKind(c) == ControlKind::FaderVert || controlKind(c) == ControlKind::SliderHoriz) grow(0, 0, 0, kFaderCapLength);
@@ -316,7 +321,8 @@ void Renderer::prepareControlArt() {
                 index_.emplace(sizeKey("fcap:" + std::string(c.skin), r.w, r.h), idx);
                 break;
             }
-            case Look::Slider: {
+            case Look::Slider:
+            case Look::Switch: {
                 std::string capSkin;
                 if (startsWith(c.skin, "cap:")) {
                     capSkin = std::string(c.skin.substr(4));
@@ -794,6 +800,15 @@ void Renderer::buildDrawList(Tab tab, const ParamBus& bus, std::vector<DrawOp>& 
                 stamp(sizeKey("s:" + capSkin, sliderCapW(r), r.h + 6), Rect{capX, r.y - 3, kSliderCapLength, r.h + 6});
                 if (!c.label.empty())
                     text(out, c.label, r.x, r.y - 15, 11, kSoftText, Align::Left);
+                break;
+            }
+            case Look::Switch: {
+                stamp(sizeKey("s:" + std::string(c.skin) + "_track", r.w, r.h), r);
+                const std::string capSkin = std::string(c.skin) + "_cap";
+                const int travel = std::max(0, r.w - kSliderCapLength);
+                const int capX = r.x + (active ? travel : 0);
+                if (active) bar(Rect{r.x + 4, r.y + r.h / 2 - 1, travel, 3}, accent);
+                stamp(sizeKey("s:" + capSkin, sliderCapW(r), r.h + 6), Rect{capX, r.y - 3, kSliderCapLength, r.h + 6});
                 break;
             }
             case Look::Pad:

@@ -15,6 +15,12 @@ namespace hem::project {
 // tag chips, the session BPM, and the ACE knobs (duration, cover strength,
 // inference steps, guidance scale), plus the HEM-structured lyric skeleton.
 // `srcWav` is the optional quantized source riff (WAV bytes).
+// The LYRIC SCRIPT EDITOR text -> bracketed sections for ACE-Step.
+// "[Verse 1]" lines start a section; parenthetical asides are dropped
+// (HEM vocal rule: no parenthetical echoes). Empty text -> the HEM
+// five-section skeleton.
+hem::ai::LyricScript parseLyricScript(const std::string& text);
+
 hem::ai::ReleaseTaskRequest buildAceReleaseRequest(hem::ui::EngineGlue& glue,
                                                    hem::ui::ParamBus&   bus,
                                                    std::vector<std::uint8_t> srcWav = {});

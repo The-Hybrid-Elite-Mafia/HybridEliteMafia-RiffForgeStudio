@@ -162,6 +162,11 @@ std::vector<std::uint8_t> HemProject::toBytes() const {
         }
         emitChunk(out, "PARM", p);
     }
+    if (hasAceLyrics) {
+        std::vector<std::uint8_t> p;
+        appendString(p, aceLyrics);
+        emitChunk(out, "LYRC", p);
+    }
     return out;
 }
 
@@ -271,6 +276,9 @@ HemProject HemProject::fromBytes(const std::vector<std::uint8_t>& bytes, bool* o
                 const float v = readFloat(bytes.data() + off); off += 4;
                 p.params.push_back({id, v});
             }
+        } else if (std::memcmp(tag, "LYRC", 4) == 0) {
+            if (!readString(bytes, off, p.aceLyrics)) return HemProject{};
+            p.hasAceLyrics = true;
         } else {
             // Unknown tag -- skip.
             off = payloadEnd;

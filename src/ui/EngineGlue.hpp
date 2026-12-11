@@ -89,9 +89,21 @@ public:
     void pushForgeInput(const float* interleaved, std::size_t frames, int channels) noexcept;
     // Mono mix of track 1's first clip (what it plays), or empty.
     std::vector<float> trackOneMono() const;
+    // Put a sound into forger layer `slot` (0..3): `mono` at `fileRate` Hz
+    // (resampled to the session rate here), `name` shown on the LAYER
+    // button. Switches the keys to the forged instrument. UI thread.
+    void loadForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name);
+    // What each forger layer holds ("" = empty), for the LAYER buttons.
+    const std::array<std::string, 4>& forgeLayerNames() const noexcept { return forgeLayerNames_; }
     void applyPendingNotes() noexcept;
     hem::dsp::ForgeParams forgeParams() const noexcept;
     hem::ai::TagSet&             aceTags()         noexcept { return aceTags_; }
+    // The ACE-Step lyric script as typed in the LYRIC SCRIPT EDITOR:
+    // bracketed section lines ("[Verse 1]") with the words under them.
+    // Sent as the lyrics= field on LAUNCH. UI thread.
+    std::string&                 aceLyrics()       noexcept { return aceLyrics_; }
+    const std::string&           aceLyrics() const noexcept { return aceLyrics_; }
+    static const char*           defaultAceLyrics() noexcept;
     // ACE-Step Studio background jobs (song + stems). UI thread.
     hem::ai::AceJobs&            aceJobs()         noexcept { return aceJobs_; }
 
@@ -238,6 +250,9 @@ private:
     hem::dsp::KarplusStrong      slidePerc_;
     hem::ai::TagSet              aceTags_;
     hem::ai::AceJobs             aceJobs_;
+    std::string                  aceLyrics_ = defaultAceLyrics();
+    std::array<std::string, 4>   forgeLayerNames_{};
+    bool                         forgeUseNext_ = false;
     // Tags set by a preset that have no on-screen chip (e.g. the
     // Instrumental-Only preset's "instrumental"/"no vocals"). The per-tick
     // tag rebuild unions these with the chip-driven tags so a preset is not

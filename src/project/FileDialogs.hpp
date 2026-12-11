@@ -35,4 +35,8 @@ std::optional<std::string> saveHemProject(const std::string& fallbackDir,
 // Pick one or more audio/MIDI files to import. Returns their full paths.
 std::vector<std::string> importMedia(const std::string& fallbackDir);
 
+// One sound file (WAV / MP3 / FLAC) for an Instrument Forge layer. Only a
+// real window asks; headless (tests, HEM_HEADLESS=1, Linux) gets nullopt.
+std::optional<std::string> pickAudioFile(const std::string& title);
+
 } // namespace hem::project

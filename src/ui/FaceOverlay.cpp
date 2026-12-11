@@ -1,6 +1,7 @@
 #include "ui/FaceOverlay.hpp"
 #include "ui/FaceLayout.hpp"
 #include "ui/ParamBus.hpp"
+#include "core/DbHelpers.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -157,12 +158,21 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
         y += 26;
     }
 
-    // Ruler: bar numbers along the top of the lanes.
+    // Zoom buttons (the two squares at the top-left of the timeline).
+    rd.textIn(out, "-", kArrZoomOut, 20, kCyan);
+    rd.textIn(out, "+", kArrZoomIn, 20, kCyan);
+    rd.text(out, "ZOOM", kArrZoomIn.x + kArrZoomIn.w + 8, kArrZoomIn.y + 8, 11, kDim, Align::Left);
+
+    // Ruler: bar numbers along the top of the lanes, from the first bar in view.
     const Rect& L = kArrLanes;
+    const int every = s.viewBars <= 16 ? 1 : s.viewBars <= 32 ? 2 : s.viewBars <= 64 ? 4 : 8;
     for (int b = 0; b < s.viewBars; ++b) {
         const int x = L.x + static_cast<int>(double(L.w) * b / s.viewBars);
-        rd.text(out, std::to_string(b + 1), x + 3, kArrTimeline.y + 18, 13, kText, Align::Left);
-        bar(out, {x, kArrTimeline.y + 36, 1, 8}, kDim);
+        const int barNo = s.viewStartBar + b + 1;
+        if ((barNo - 1) % every == 0) {
+            rd.text(out, std::to_string(barNo), x + 3, kArrTimeline.y + 18, 13, kText, Align::Left);
+            bar(out, {x, kArrTimeline.y + 36, 1, 8}, kDim);
+        }
         bar(out, {x, L.y, 1, L.h}, kGrid);
     }
     const int rowH = kArrTrackHeaders.h / kArrTrackRows;
@@ -215,6 +225,27 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
     ladder(out, {kArrInspectorMeter.x + 8, kArrInspectorMeter.y + 8, kArrInspectorMeter.w - 16, kArrInspectorMeter.h - 16}, lv, 2, 22);
 }
 
+// "0.0 dB" for a fader position (0.75 = 0 dB), "OFF" at the bottom.
+std::string faderDb(float pos) {
+    const float g = hem::faderGain(pos);
+    if (g <= 1e-5f) return "OFF";
+    char b[32];
+    std::snprintf(b, sizeof b, "%+.1f dB", static_cast<double>(20.0f * std::log10(g)));
+    return b;
+}
+
+void arrangeReadouts(const Renderer& rd, const ParamBus& bus, std::vector<DrawOp>& out) {
+    // KEY: the session key next to the plate's "KEY:", the knob's snap amount under it.
+    std::string k = keyName(bus.get(ParamId::SessionKey));
+    if (const auto sp = k.find(" MINOR"); sp != std::string::npos) k = k.substr(0, sp) + " MIN";
+    if (const auto sp = k.find(" MAJOR"); sp != std::string::npos) k = k.substr(0, sp) + " MAJ";
+    rd.text(out, k, 1012, 846, 14, kAmber, Align::Left, 56);
+    rd.text(out, "SNAP " + std::to_string(static_cast<int>(std::lround(bus.get(ParamId::RiffRepair_KeyScaleSnap) * 100.0f))) + "%",
+            1012, 866, 10, kDim, Align::Left, 56);
+    // The big knob is the master volume.
+    rd.text(out, "MASTER " + faderDb(bus.get(ParamId::Track_MasterFader)), 1745, 700, 11, kCyan, Align::Center);
+}
+
 // ---- Tab 2 --------------------------------------------------------------------
 
 void mixer(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vector<DrawOp>& out) {
@@ -248,6 +279,7 @@ void mixer(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vec
         if (!nm.empty())
             rd.text(out, nm, kMixInsertX + 30, kMixInsertY[static_cast<std::size_t>(i)] + 5, 13, kCyan, Align::Left, kMixInsertW - 36);
     }
+    rd.text(out, "MASTER VOLUME  " + faderDb(bus.get(ParamId::Track_MasterFader)), 1604, 878, 11, kCyan, Align::Center);
     const float lv[2] = {s.masterL, s.masterR};
     ladder(out, {kMixOutputMeter.x + 6, kMixOutputMeter.y + 6, kMixOutputMeter.w - 12, kMixOutputMeter.h - 12}, lv, 2, 28);
 }
@@ -268,6 +300,17 @@ void forge(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
         rd.textIn(out, s.rootText, {rb.x, rb.y + 4, rb.w, 34}, 22, kCyan);
         rd.textIn(out, "YIN DETECTED", {rb.x, rb.y + 38, rb.w, 22}, 12, kAmber);
     }
+    // LAYER buttons: what each holds, lit when loaded.
+    for (int i = 0; i < 4; ++i) {
+        const Rect& r = kForgeLayer[i];
+        const bool on = s.layerLoaded[static_cast<std::size_t>(i)];
+        const std::string& nm = s.layerNames[static_cast<std::size_t>(i)];
+        if (on) glow(rd, out, r, kCyan);
+        rd.textIn(out, "LAYER " + std::to_string(i + 1) + (on ? ":  " + (nm.empty() ? std::string("loaded") : nm) : std::string("  -  click to load a sound")),
+                  r, on ? 13 : 12, on ? kCyan : kText);
+    }
+    if (s.forgeKeys)
+        rd.text(out, "KEYS PLAY: FORGED INSTRUMENT  (press a mode button to go back)", 1010, 340, 12, kAmber, Align::Left, 880);
 }
 
 // ---- Tab 4 --------------------------------------------------------------------
@@ -297,10 +340,11 @@ void beat(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vect
 void ace(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vector<DrawOp>& out) {
     using namespace layout;
     // Status bar with its LED.
-    const Rgba8 led = s.aceBusy ? kAmber : (s.aceStatus.find("fail") != std::string::npos ||
-                                             s.aceStatus.find("could not") != std::string::npos ? kRed : kGreen);
+    // The light is green only when the ACE-Step server actually answers.
+    const Rgba8 led = s.aceBusy ? kAmber : s.aceOnline == 1 ? kGreen : s.aceOnline == 2 ? kRed : kDim;
+    const char* what = s.aceBusy ? "WORKING  " : s.aceOnline == 1 ? "ONLINE  " : s.aceOnline == 2 ? "NOT RUNNING  " : "CHECKING  ";
     bar(out, {kAceStatusBar.x + 8, kAceStatusBar.y + 8, 8, 8}, led);
-    rd.text(out, std::string(s.aceBusy ? "WORKING  " : "LOCAL  ") + s.aceServer,
+    rd.text(out, std::string(what) + s.aceServer,
             kAceStatusBar.x + 26, kAceStatusBar.y + 4, 14, led, Align::Left, kAceStatusBar.w - 34);
 
     // Input riff source.
@@ -328,7 +372,8 @@ void ace(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vecto
     // Lyric script.
     const Rect& lb = kAceLyrics;
     int y = lb.y + 10;
-    for (const auto& [head, body] : s.lyrics) {
+    // In the app window a typing box sits here instead (it draws the text).
+    for (const auto& [head, body] : s.lyricsLive ? decltype(s.lyrics){} : s.lyrics) {
         if (y + 20 > lb.y + lb.h) break;
         rd.text(out, "[" + head + "]", lb.x + 10, y, 14, kAmber, Align::Left, lb.w - 20);
         y += 22;
@@ -338,7 +383,6 @@ void ace(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vecto
         }
         y += 6;
     }
-    rd.text(out, "Lyric lines: typing them in is not built yet.", lb.x + 10, lb.y + lb.h - 22, 11, kDim, Align::Left, lb.w - 20);
 
     // Stem rows: name and an LED strip for the stem's state.
     for (int i = 0; i < 13; ++i) {
@@ -350,6 +394,7 @@ void ace(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vecto
         hstrip(out, {kAceStemMeterX, ry, kAceStemMeterW, 20}, lv, 8, c);
     }
     hstrip(out, {kAceStemMeterX, kAceMasterRowY, kAceStemMeterW, 20}, toMeter(std::max(s.masterL, s.masterR)), 8, kGreen);
+    rd.textIn(out, faderDb(bus.get(ParamId::Track_MasterFader)), {1771, kAceMasterRowY + 1, 69, 20}, 12, kCyan);
 
     // Progress.
     const Rect& pb = kAceProgress;
@@ -369,7 +414,7 @@ bool inside(const Rect& r, int x, int y) { return x >= r.x && y >= r.y && x < r.
 void appendFace(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vector<DrawOp>& out) {
     topStrip(rd, s, bus, out);
     switch (s.tab) {
-        case Tab::ArrangeRiffLab:  arrange(rd, s, out); break;
+        case Tab::ArrangeRiffLab:  arrange(rd, s, out); arrangeReadouts(rd, bus, out); break;
         case Tab::ConsoleMixer:    mixer(rd, s, bus, out); break;
         case Tab::InstrumentForge: forge(rd, s, out); break;
         case Tab::BeatPianoRoll:   beat(rd, s, bus, out); break;
@@ -382,6 +427,7 @@ std::vector<Rect> faceGlowRects() {
     for (const auto& g : layout::kTop)
         for (const auto& t : g.tabs) v.push_back(t);
     for (const auto& t : layout::kArrBrowserTabs) v.push_back(t);
+    for (const auto& t : layout::kForgeLayer) v.push_back(t);
     return v;
 }
 
@@ -409,6 +455,16 @@ int bankArrowHit(int x, int y) noexcept {
     if (x >= 1165 && x < 1205) return 0;
     if (x >= 1220 && x < 1262) return 1;
     return -1;
+}
+
+int zoomButtonHit(int x, int y) noexcept {
+    if (inside(layout::kArrZoomOut, x, y)) return 0;
+    if (inside(layout::kArrZoomIn, x, y))  return 1;
+    return -1;
+}
+
+bool arrangeLanesHit(int x, int y) noexcept {
+    return inside(layout::kArrTimeline, x, y);
 }
 
 bool audioPanelHit(Tab current, int x, int y) noexcept {

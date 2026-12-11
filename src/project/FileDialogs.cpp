@@ -3,6 +3,7 @@
 #include <cstdlib>
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <system_error>
 
@@ -42,15 +43,17 @@ std::optional<std::string> newestWithExt(const std::string& dir, const char* ext
     return pick.string();
 }
 
-// Every regular .wav / .mid file in `dir`, sorted for a stable order.
+// Every regular .wav / .mp3 / .flac / .mid file in `dir`, sorted for a stable order.
 std::vector<std::string> mediaIn(const std::string& dir) {
     std::error_code ec;
     std::vector<std::string> out;
     for (auto& de : fs::directory_iterator(dir, ec)) {
         if (ec) break;
         if (!de.is_regular_file(ec)) continue;
-        const auto e = de.path().extension();
-        if (e == ".wav" || e == ".mid") out.push_back(de.path().string());
+        std::string e = de.path().extension().string();
+        for (auto& c : e) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (e == ".wav" || e == ".mp3" || e == ".flac" || e == ".mid" || e == ".midi")
+            out.push_back(de.path().string());
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -175,11 +178,11 @@ std::vector<std::string> importMedia(const std::string& fallbackDir) {
         if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
                                        IID_PPV_ARGS(&dlg))) && dlg) {
             const COMDLG_FILTERSPEC filters[] = {
-                {L"Audio / MIDI (*.wav;*.mid)", L"*.wav;*.mid"},
+                {L"Audio / MIDI (*.wav;*.mp3;*.flac;*.mid)", L"*.wav;*.mp3;*.flac;*.mid;*.midi"},
                 {L"All files (*.*)", L"*.*"},
             };
             dlg->SetFileTypes(2, filters);
-            dlg->SetTitle(L"Import Stems / WAV / MIDI");
+            dlg->SetTitle(L"Import Songs / Stems / MIDI (WAV, MP3, FLAC, MID)");
             DWORD opts = 0;
             dlg->GetOptions(&opts);
             dlg->SetOptions(opts | FOS_ALLOWMULTISELECT);
@@ -205,6 +208,37 @@ std::vector<std::string> importMedia(const std::string& fallbackDir) {
     }
 #endif
     return mediaIn(fallbackDir);
+}
+
+std::optional<std::string> pickAudioFile(const std::string& title) {
+#if HEM_FILE_DIALOGS_WIN32
+    ComScope com;
+    if (dialogsAllowed() && com.ok) {
+        IFileOpenDialog* dlg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                       IID_PPV_ARGS(&dlg))) && dlg) {
+            const COMDLG_FILTERSPEC filters[] = {
+                {L"Audio (*.wav;*.mp3;*.flac)", L"*.wav;*.mp3;*.flac"},
+                {L"All files (*.*)", L"*.*"},
+            };
+            dlg->SetFileTypes(2, filters);
+            dlg->SetTitle(widen(title).c_str());
+            std::optional<std::string> result;
+            if (SUCCEEDED(dlg->Show(nullptr))) {
+                IShellItem* item = nullptr;
+                if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+                    result = shellItemPath(item);
+                    item->Release();
+                }
+            }
+            dlg->Release();
+            return result;
+        }
+    }
+#else
+    (void)title;
+#endif
+    return std::nullopt;
 }
 
 } // namespace hem::project

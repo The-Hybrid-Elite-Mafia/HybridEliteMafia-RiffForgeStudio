@@ -72,7 +72,10 @@ namespace {
 // Dec 2026 faceplate: the ACE-Step stem matrix shows all 13 rows at once
 // (Steven's plate), so the 2 bank buttons went and stems 8-13 got their own
 // fader + IMPORT: +10 placements, +11 parameters (12 new, bank select gone).
-constexpr std::size_t kExpectedPlacements = 530;
+// Then the master volume got a second and third home on the plates that
+// print one (Mixer big circle, ACE FULL MIXDOWN slider): +2 placements,
+// same parameter (its job already covers it).
+constexpr std::size_t kExpectedPlacements = 532;
 constexpr std::size_t kExpectedParams     = 374;
 
 // Fixed thresholds (written before the first run; never loosened).

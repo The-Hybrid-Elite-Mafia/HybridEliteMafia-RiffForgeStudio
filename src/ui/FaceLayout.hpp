@@ -70,6 +70,11 @@ inline constexpr int  kArrTrackRows     = 6;
 inline constexpr Rect kArrRiffWave      = {494, 695, 460, 124};
 inline constexpr Rect kArrPitchView     = {964, 695, 463, 125};
 inline constexpr Rect kArrInspectorMeter= {1726, 307, 99, 270};
+// The two square buttons at the top-left of the timeline window: zoom.
+inline constexpr Rect kArrZoomOut       = {506, 281, 33, 31};
+inline constexpr Rect kArrZoomIn        = {549, 281, 34, 31};
+// Forger LAYER buttons (the manifest places the controls on the same rects).
+inline constexpr Rect kForgeLayer[4]    = {{122, 573, 386, 32}, {531, 573, 385, 32}, {122, 625, 386, 35}, {532, 625, 384, 35}};
 inline constexpr Rect kArrSendBar       = {1484, 857, 329, 45};
 
 // ---- Tab 2 ----------------------------------------------------------------

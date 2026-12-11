@@ -40,6 +40,7 @@ struct FaceState {
     int    selectedTrack = 0;
     double playhead = -1.0;            // 0..1 of the view, < 0 = hidden
     int    viewBars = 13;              // bars shown across the lanes
+    int    viewStartBar = 0;           // first bar shown (0-based)
     std::vector<float> riffPeaks;      // track 1, for the Riff Repair editor
     std::array<std::string, 6> inserts;  // selected track's VST3 slots ("" = empty)
     int    browserTab = 2;             // 0 SFZ, 1 SPLICE, 2 VST3
@@ -54,12 +55,16 @@ struct FaceState {
     std::string rootText;              // "ROOT: D3 (146.8 Hz)" or ""
     std::vector<float> forgePeaks;
     std::array<bool, 4> layerLoaded{};
+    std::array<std::string, 4> layerNames;   // what each layer holds
+    bool   forgeKeys = false;          // the keyboard plays the forged sound
 
     // Tab 4
     int playStep = -1;                 // step the Beat Forge is on, -1 stopped
 
     // Tab 5
     std::string aceServer = "127.0.0.1:8001";
+    int    aceOnline = 0;              // 0 not checked yet, 1 answering, 2 not running
+    bool   lyricsLive = false;         // the window draws a typing box over the script
     bool   aceBusy = false;
     float  aceProgress = 0.0f;
     std::string aceStatus;
@@ -84,5 +89,7 @@ int  browserTabHit(int x, int y) noexcept;
 int  trackRowHit(int x, int y) noexcept;
 int  bankArrowHit(int x, int y) noexcept;       // -1 none, 0 left, 1 right
 bool audioPanelHit(Tab current, int x, int y) noexcept;
+int  zoomButtonHit(int x, int y) noexcept;      // Arrange: -1 none, 0 zoom out, 1 zoom in
+bool arrangeLanesHit(int x, int y) noexcept;    // over the timeline (wheel scrolls it)
 
 } // namespace hem::ui

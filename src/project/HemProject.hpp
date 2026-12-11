@@ -74,6 +74,9 @@ struct HemProject {
     // "PARM": every saved control setting (mixer, beat pads, knobs) as
     // (parameter id, value) pairs. Older files have none.
     std::vector<std::pair<std::int32_t, float>> params;
+    // "LYRC": the ACE-Step lyric script as typed. Older files have none.
+    std::string aceLyrics;
+    bool        hasAceLyrics = false;
 
     // Serialize to raw bytes.
     std::vector<std::uint8_t> toBytes() const;

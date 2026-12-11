@@ -13,8 +13,10 @@
 // header never reaches the rest of the codebase.
 #define MINIAUDIO_IMPLEMENTATION
 #define MA_NO_ENCODING
-#define MA_NO_DECODING
+// Decoding stays on: IMPORT reads MP3 and FLAC with miniaudio's built-in
+// (public-domain) decoders -- see decodeAudioFile() at the end.
 #include "miniaudio.h"
+#include "audio/AudioDecode.hpp"
 
 namespace hem::audio {
 
@@ -481,6 +483,60 @@ void MiniaudioBackend::stop() {
         ma_context_uninit(&d.context);
         d.contextReady = false;
     }
+}
+
+bool decodeAudioFile(const std::string& path, hem::project::WavBuffer& out, std::string* error) {
+    out = hem::project::WavBuffer{};
+    out.numChannels = 0;
+    ma_decoder_config cfg = ma_decoder_config_init(ma_format_f32, 0, 0);   // native channels + rate
+    ma_decoder dec;
+#if defined(_WIN32)
+    std::wstring wpath;
+    {
+        const int n = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        if (n > 0) {
+            wpath.assign(static_cast<std::size_t>(n - 1), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), n);
+        }
+    }
+    const ma_result rc = ma_decoder_init_file_w(wpath.c_str(), &cfg, &dec);
+#else
+    const ma_result rc = ma_decoder_init_file(path.c_str(), &cfg, &dec);
+#endif
+    if (rc != MA_SUCCESS) {
+        if (error) *error = std::string("could not read this audio file (") + ma_result_description(rc) + ")";
+        return false;
+    }
+    const int ch = static_cast<int>(dec.outputChannels);
+    const int sr = static_cast<int>(dec.outputSampleRate);
+    if (ch <= 0 || sr <= 0) {
+        ma_decoder_uninit(&dec);
+        if (error) *error = "the file has no audio channels";
+        return false;
+    }
+    out.numChannels = ch;
+    out.sampleRate  = sr;
+    out.channels.assign(static_cast<std::size_t>(ch), {});
+    ma_uint64 total = 0;
+    if (ma_decoder_get_length_in_pcm_frames(&dec, &total) == MA_SUCCESS && total > 0)
+        for (auto& c : out.channels) c.reserve(static_cast<std::size_t>(total));
+    std::vector<float> chunk(static_cast<std::size_t>(4096) * static_cast<std::size_t>(ch));
+    for (;;) {
+        ma_uint64 got = 0;
+        const ma_result r = ma_decoder_read_pcm_frames(&dec, chunk.data(), 4096, &got);
+        for (ma_uint64 f = 0; f < got; ++f)
+            for (int c = 0; c < ch; ++c)
+                out.channels[static_cast<std::size_t>(c)].push_back(
+                    chunk[static_cast<std::size_t>(f) * static_cast<std::size_t>(ch) + static_cast<std::size_t>(c)]);
+        if (r != MA_SUCCESS || got < 4096) break;
+    }
+    ma_decoder_uninit(&dec);
+    if (out.numFrames() == 0) {
+        out.numChannels = 0;
+        if (error) *error = "the file decoded to no audio";
+        return false;
+    }
+    return true;
 }
 
 } // namespace hem::audio

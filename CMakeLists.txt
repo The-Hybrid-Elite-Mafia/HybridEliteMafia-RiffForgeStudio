@@ -98,6 +98,7 @@ add_library(hem_core STATIC
     src/ai/AceStepLocalBridge.cpp
 
     src/project/WavIo.cpp
+    src/project/AudioFileRead.cpp
     src/project/HemProject.cpp
     src/project/BounceEngine.cpp
     src/project/ProjectCommands.cpp
@@ -263,6 +264,8 @@ if(HEM_BUILD_TESTS)
     add_dependencies(forge_verification
         HemTestGain HemTestSynth HemTestCrash HemTestHang hem_vst3_probe
         HybridEliteMafia_RiffForgeStudio)
+    set_property(SOURCE tests/gates_session.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "HEM_TEST_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
     set_property(SOURCE tests/gates_vst3.cpp APPEND PROPERTY COMPILE_DEFINITIONS
         "HEM_VST3_FIXTURE_DIR=\"${HEM_VST3_FIXTURE_DIR}\""
         "HEM_VST3_HANG_DIR=\"${HEM_VST3_HANG_DIR}\""

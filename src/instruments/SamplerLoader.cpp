@@ -1,6 +1,7 @@
 #include "instruments/SamplerLoader.hpp"
 #include "dsp/Yin.hpp"
 #include "project/WavIo.hpp"
+#include "project/AudioFileRead.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -12,7 +13,7 @@ std::optional<std::size_t> loadWavIntoSampler(Sampler& sampler,
                                               const std::string& wavPath,
                                               const std::string& layerName,
                                               std::optional<float> rootHzHint) {
-    const auto buf = hem::project::readWav(wavPath);
+    const auto buf = hem::project::readAudioFile(wavPath);
     if (buf.numChannels == 0 || buf.numFrames() <= 0) return std::nullopt;
 
     SampleLayer layer;
