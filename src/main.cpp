@@ -34,6 +34,15 @@ int main(int argc, char** argv) {
         return probeExit;
 
     std::string root = (argc > 1) ? argv[1] : ".";
+    // Started from a shortcut or the Start menu the current folder may not
+    // be the install folder: find the faceplates next to the program.
+    if (argc <= 1 && argv && argv[0]) {
+        std::error_code ec;
+        if (!std::filesystem::exists(std::filesystem::path(root) / "faceplates", ec)) {
+            const auto exeDir = std::filesystem::absolute(argv[0], ec).parent_path();
+            if (!ec && std::filesystem::exists(exeDir / "faceplates", ec)) root = exeDir.string();
+        }
+    }
     std::string facesDir = root + "/faceplates";
     std::string outDir   = root + "/build/snapshots";
 

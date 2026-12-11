@@ -54,6 +54,18 @@ jobs:
           name: HybridEliteMafia_RiffForgeStudio-win-x64
           path: dist/HybridEliteMafia-RiffForgeStudio/
           if-no-files-found: error
+      - name: Build installer (Inno Setup)
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\RiffForgeStudio.iss
+          Get-ChildItem dist\*.exe
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: RiffForge-Studio-Setup
+          path: dist/RiffForge-Studio-Setup-*.exe
+          if-no-files-found: error
       # Independent acceptance harness (tests/riffforge_harness.cpp, supplied
       # by the owner). Runs after the build upload so the build is still
       # downloadable; exits 1 while any of its checks fails, so this job

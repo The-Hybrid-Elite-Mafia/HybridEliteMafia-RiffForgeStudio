@@ -41,6 +41,23 @@
 
 namespace hem::ui {
 
+namespace {
+// Where projects, bounces and the audio-device choice go. Installed in
+// Program Files the app folder is read-only, so on Windows this is
+// Documents\RiffForge Studio (made if missing); elsewhere ./projects.
+std::string defaultProjectDir() {
+#ifdef _WIN32
+    if (const char* up = std::getenv("USERPROFILE")) {
+        std::filesystem::path d = std::filesystem::path(up) / "Documents" / "RiffForge Studio";
+        std::error_code ec;
+        std::filesystem::create_directories(d, ec);
+        if (!ec) return d.string();
+    }
+#endif
+    return "./projects";
+}
+} // namespace
+
 struct App::Impl {
     GLFWwindow*                 window = nullptr;
     unsigned int                tex    = 0;
@@ -70,7 +87,7 @@ struct App::Impl {
     bool                        prevMouseDown = false;
     bool                        prevRightDown = false;
     double                      scrollNotches = 0.0;   // from the GLFW scroll callback
-    std::string                 projectDir   = "./projects";
+    std::string                 projectDir   = defaultProjectDir();
     std::string                 statusLine;
 
     // VST3 plugin picker (Track Inspector slot buttons).
@@ -161,6 +178,12 @@ bool App::init() {
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    {
+        // Window positions file next to the VST3 cache (the install folder
+        // can be read-only).
+        static std::string iniPath = (vst3CachePath().parent_path() / "imgui.ini").string();
+        ImGui::GetIO().IniFilename = iniPath.c_str();
+    }
     ImGui_ImplGlfw_InitForOpenGL(impl_->window, true);
     ImGui_ImplOpenGL3_Init("#version 150");
     applyHemStyle();
