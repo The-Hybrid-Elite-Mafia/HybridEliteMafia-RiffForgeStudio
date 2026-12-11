@@ -698,8 +698,8 @@ void gate_FileNew_ResetsSession() {
     check(glue.transport().state() == hem::Transport::State::Stopped &&
           glue.transport().positionSamples() == 0,
           "NEW: transport stopped at the start");
-    check(samePattern(glue.beatPattern(), hem::midi::generateCountryTrapPattern()),
-          "NEW: beat pattern back to the default country-trap pattern");
+    check(samePattern(glue.beatPattern(), hem::midi::BeatPattern{}),
+          "NEW: beat pattern is empty, so PLAY plays only your own audio");
 
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

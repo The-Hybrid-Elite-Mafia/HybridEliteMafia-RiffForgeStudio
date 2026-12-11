@@ -4,7 +4,7 @@
 ; uninstalls never touch them.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #define AppName "RiffForge Studio"
 #define AppExe  "HybridEliteMafia_RiffForgeStudio.exe"

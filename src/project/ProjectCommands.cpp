@@ -320,7 +320,9 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.transport().setState(hem::Transport::State::Stopped);
         glue.transport().setPositionSamples(0);
         glue.timeline().clear();
-        glue.setBeatPattern(hem::midi::generateCountryTrapPattern());
+        // A new project starts silent: no beat steps until you generate or
+        // draw them (the beat plays along with the song on PLAY).
+        glue.setBeatPattern(hem::midi::BeatPattern{});
         glue.resetForge();
         glue.setPianoRoll({});
         clearPluginSlots(glue);

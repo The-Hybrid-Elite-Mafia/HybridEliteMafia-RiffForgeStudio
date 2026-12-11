@@ -189,6 +189,9 @@ bool App::init() {
     applyHemStyle();
 
     impl_->glue      = std::make_unique<hem::ui::EngineGlue>(48000.0);
+    // The studio opens silent: the 32-step beat stays empty until you press
+    // ONE-CLICK BEAT GENERATE or click steps, so PLAY plays only your audio.
+    impl_->glue->setBeatPattern(hem::midi::BeatPattern{});
     impl_->renderer  = std::make_unique<hem::ui::Renderer>(facesDir_);
     impl_->renderer->ensureAssetsLoaded();
     impl_->fb.resize(hem::ui::kCanvasWidth, hem::ui::kCanvasHeight);
