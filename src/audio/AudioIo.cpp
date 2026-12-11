@@ -197,12 +197,14 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
         }
 
         // 4. Fader / pan ramp into the master sum; 5. post-fader Sends A/B.
+        float peak = 0.0f;
         for (std::size_t s = 0; s < n; ++s) {
             const float fi = static_cast<float>(s);
             const float gL = rampAt(m.l0, m.l1, invN, fi);
             const float gR = rampAt(m.r0, m.r1, invN, fi);
             const float oL = trkL_[s] * gL;
             const float oR = trkR_[s] * gR;
+            peak = std::max(peak, std::max(std::fabs(oL), std::fabs(oR)));
             tlBuf[2 * s    ] += oL;
             tlBuf[2 * s + 1] += oR;
             if (!sendZero) {
@@ -214,6 +216,8 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
                 dlySendR_[s] += oR * b;
             }
         }
+        if (i < hem::ui::kMixerStrips)
+            hem::ui::EngineGlue::LevelMeters::raise(glue_.meters().strip[static_cast<std::size_t>(i)], peak);
         if (!sendZero) {
             if (sa0 != 0.0f || sa1 != 0.0f) anyRevSend = true;
             if (sb0 != 0.0f || sb1 != 0.0f) anyDlySend = true;
@@ -631,6 +635,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     glue_.masterInserts().process(chL_.data(), chR_.data(),
                                   static_cast<int>(n), tinfo);
 
+    float mPeakL = 0.0f, mPeakR = 0.0f;
     for (std::size_t i = 0; i < n; ++i) {
         float l = chL_[i] + clickScratch_[i];
         float r = chR_[i] + clickScratch_[i];
@@ -641,7 +646,11 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         limiter_.processFrame(l, r);
         outInterleaved[2 * i    ] = l * monScratch_[i];
         outInterleaved[2 * i + 1] = r * monScratch_[i];
+        mPeakL = std::max(mPeakL, std::fabs(l));
+        mPeakR = std::max(mPeakR, std::fabs(r));
     }
+    hem::ui::EngineGlue::LevelMeters::raise(glue_.meters().masterL, mPeakL);
+    hem::ui::EngineGlue::LevelMeters::raise(glue_.meters().masterR, mPeakR);
 
     for (std::size_t l = 0; l < prevLaneGain_.size(); ++l) prevLaneGain_[l] = beatCtl.laneGain[l];
     prevBeatL_  = beatL;

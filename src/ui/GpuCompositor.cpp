@@ -173,6 +173,15 @@ void main() {
         vec4 c = texelFetch(uTex, clamp(s, ivec2(0), t - 1), 0);
         if (c.a <= 0.0) discard;
         fragColor = c;
+    } else if (vMode > 1.5) {
+        // Tinted image: the texture's alpha in the op's colour (text, glows).
+        ivec2 p = ivec2(floor(gl_FragCoord.xy)) - ivec2(vRect.xy);
+        ivec2 r = max(ivec2(vRect.zw), ivec2(1));
+        ivec2 t = ivec2(vTexSize);
+        ivec2 s = ivec2((p.x * t.x) / r.x, (p.y * t.y) / r.y);
+        float a = texelFetch(uTex, clamp(s, ivec2(0), t - 1), 0).a * vColor.a;
+        if (a <= 0.0) discard;
+        fragColor = vec4(vColor.rgb, a);
     } else {
         fragColor = vColor;
     }
@@ -402,6 +411,14 @@ void GpuCompositor::render(const std::vector<DrawOp>& ops) {
                 beginBatch(textures_[i], true);
                 pushQuad(op.rect.x, op.rect.y, op.rect.w, op.rect.h, op.rect,
                          Rgba8{}, 0.0f, texW_[i], texH_[i]);
+                break;
+            }
+            case DrawOp::Type::TintImage: {
+                const auto i = static_cast<std::size_t>(op.image);
+                if (op.image < 0 || i >= textures_.size() || textures_[i] == 0) break;
+                beginBatch(textures_[i], true);
+                pushQuad(op.rect.x, op.rect.y, op.rect.w, op.rect.h, op.rect,
+                         op.color, 2.0f, texW_[i], texH_[i]);
                 break;
             }
             case DrawOp::Type::Clear:

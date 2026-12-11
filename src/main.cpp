@@ -7,6 +7,7 @@
 #include "ui/EngineGlue.hpp"
 #include "ui/ParamBus.hpp"
 #include "ui/Renderer.hpp"
+#include "ui/FaceFeed.hpp"
 #include "ui/PixelBuffer.hpp"
 #include "ui/ControlManifest.hpp"
 #include "ui/Theme.hpp"
@@ -69,8 +70,14 @@ int main(int argc, char** argv) {
     };
 
     hem::ui::PixelBuffer fb(hem::ui::kCanvasWidth, hem::ui::kCanvasHeight);
+    hem::ui::FaceFeed feed;
+    std::vector<hem::ui::DrawOp> ops;
     for (int i = 0; i < 5; ++i) {
-        renderer.paintTab(tabs[i], bus, fb);
+        // Controls, then the live faceplate (readouts, meters, names).
+        renderer.buildDrawList(tabs[i], bus, ops);
+        feed.update(glue, bus, tabs[i], 0.016);
+        hem::ui::appendFace(renderer, feed.state(), bus, ops);
+        renderer.execute(ops, fb);
         const std::string path = outDir + "/" + names[i] + ".png";
         if (!fb.saveToPng(path)) {
             std::fprintf(stderr, "[main] failed to save %s\n", path.c_str());

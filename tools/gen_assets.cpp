@@ -3,9 +3,10 @@
 // transparent sprite library. Runs once at build time; outputs land in
 // `faceplates/clean_plates/` and `faceplates/sprites/`.
 //
-// The engineering substitution for a GPU-model raster inpaint: every
-// clean plate is DRAWN from the locked HEM palette here, so no movable
-// control is ever baked into the background.
+// The clean plates the app draws are Steven's own art, made by
+// tools/art/import_art.py; the drawn plates here are only a stand-in
+// written when a plate file is missing. The sprites below are the
+// fallback for controls without a cut-out ("skin").
 
 #include "tools/MiniPng.hpp"
 #include "ui/ControlManifest.hpp"
@@ -494,11 +495,18 @@ int main(int argc, char** argv) {
     fs::create_directories(spritesDir);
 
     // ---- Clean plates ----
-    writeImage(platesDir + "/01_arrange_riff_lab_clean.png", makeArrangeClean());
-    writeImage(platesDir + "/02_console_mixer_clean.png",    makeMixerClean());
-    writeImage(platesDir + "/03_instrument_forge_clean.png", makeInstrumentClean());
-    writeImage(platesDir + "/04_beat_piano_roll_clean.png",  makeBeatClean());
-    writeImage(platesDir + "/05_acestep_studio_clean.png",   makeAceClean());
+    // Steven's own plates (tools/art/import_art.py) live in this folder and
+    // are what the app draws. A drawn stand-in is written only where a
+    // plate is missing, so a build never overwrites his art.
+    const auto plate = [&](const char* name, auto make) {
+        const std::string path = platesDir + "/" + name;
+        if (!fs::exists(path)) writeImage(path, make());
+    };
+    plate("01_arrange_riff_lab_clean.png", makeArrangeClean);
+    plate("02_console_mixer_clean.png",    makeMixerClean);
+    plate("03_instrument_forge_clean.png", makeInstrumentClean);
+    plate("04_beat_piano_roll_clean.png",  makeBeatClean);
+    plate("05_acestep_studio_clean.png",   makeAceClean);
 
     // ---- Sprites ----
     writeImage(spritesDir + "/knob_cap_48.png",  makeKnobCap(48));
@@ -549,6 +557,6 @@ int main(int argc, char** argv) {
     writeImage(spritesDir + "/launch_button_small.png", makeLaunchButton(180, 48));
     writeImage(spritesDir + "/launch_button_large.png", makeLaunchButton(660, 70));
 
-    std::printf("gen_assets: wrote clean plates and sprite library.\n");
+    std::printf("gen_assets: sprite library written; clean plates kept.\n");
     return 0;
 }

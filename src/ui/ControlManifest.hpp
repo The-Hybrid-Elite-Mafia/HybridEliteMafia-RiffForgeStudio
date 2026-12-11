@@ -361,6 +361,15 @@ struct ControlDecl {
     int              slot  = kSlotNone;
     // Radio buttons: the value this button selects.
     float            value = 0.0f;
+    // Art: which cut-out from Steven's sheets draws this control, as
+    // "<tab>/<piece>" under faceplates/skins (e.g. "ace/knob"). Sliders
+    // name a pair: "<tab>/<piece>" -> <piece>_track + <piece>_cap; a skin
+    // written "cap:<tab>/<piece>" draws only the cap because the plate
+    // already has the slot. Empty: the generated stand-in sprites.
+    std::string_view skin  = {};
+    // Text printed on the control (buttons) or under it (knobs). "{v}"
+    // is replaced by the control's current value, e.g. "1/16" or "85%".
+    std::string_view label = {};
 };
 
 // How a control reacts to the mouse.

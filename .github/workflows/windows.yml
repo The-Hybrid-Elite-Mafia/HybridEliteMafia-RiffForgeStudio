@@ -36,6 +36,8 @@ jobs:
           Copy-Item build\HybridEliteMafia_RiffForgeStudio.exe dist\HybridEliteMafia-RiffForgeStudio\
           Copy-Item -Recurse faceplates\clean_plates dist\HybridEliteMafia-RiffForgeStudio\faceplates\clean_plates
           Copy-Item -Recurse faceplates\sprites      dist\HybridEliteMafia-RiffForgeStudio\faceplates\sprites
+          Copy-Item -Recurse faceplates\skins        dist\HybridEliteMafia-RiffForgeStudio\faceplates\skins
+          Copy-Item -Recurse faceplates\font         dist\HybridEliteMafia-RiffForgeStudio\faceplates\font
           # Bundle MSVC runtime side-by-side
           $vc = Get-ChildItem -Path "$env:VCINSTALLDIR\Redist\MSVC" -Directory | Sort-Object Name -Descending | Select-Object -First 1
           if ($vc) {

@@ -1,0 +1,192 @@
+#include "ui/FaceFeed.hpp"
+#include "ui/EngineGlue.hpp"
+#include "ui/FaceLayout.hpp"
+#include "ui/ParamBus.hpp"
+#include "ai/AceJobs.hpp"
+#include "vst/InsertChain.hpp"
+#include "vst/Vst3Plugin.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+
+namespace hem::ui {
+
+std::string noteName(float hz) {
+    if (!(hz > 0.0f)) return {};
+    static const char* const n[12] = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"};
+    const int midi = static_cast<int>(std::lround(69.0 + 12.0 * std::log2(static_cast<double>(hz) / 440.0)));
+    char b[48];
+    std::snprintf(b, sizeof b, "%s%d (%.1f Hz)", n[((midi % 12) + 12) % 12], midi / 12 - 1, static_cast<double>(hz));
+    return b;
+}
+
+const std::vector<float>& FaceFeed::peaksOf(const std::vector<float>& mono, std::size_t offset,
+                                            std::size_t length, int bins) {
+    const auto key = std::make_tuple(static_cast<const void*>(mono.data()), offset, length, bins);
+    auto it = peakCache_.find(key);
+    if (it != peakCache_.end()) return it->second;
+    if (peakCache_.size() > 256) peakCache_.clear();
+    std::vector<float> p(static_cast<std::size_t>(bins), 0.0f);
+    const std::size_t end = std::min(mono.size(), offset + length);
+    if (end > offset && bins > 0) {
+        const double per = double(end - offset) / bins;
+        float top = 1e-6f;
+        for (int b = 0; b < bins; ++b) {
+            const auto a = offset + static_cast<std::size_t>(b * per);
+            const auto z = std::min(end, offset + static_cast<std::size_t>((b + 1) * per) + 1);
+            float m = 0.0f;
+            for (std::size_t i = a; i < z; i += 4) m = std::max(m, std::fabs(mono[i]));
+            p[static_cast<std::size_t>(b)] = m;
+            top = std::max(top, m);
+        }
+        // Scale so quiet takes still show their shape.
+        const float k = top < 0.25f ? 0.25f / top : 1.0f;
+        for (float& v : p) v = std::min(1.0f, v * k);
+    }
+    return peakCache_.emplace(key, std::move(p)).first->second;
+}
+
+void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt) {
+    FaceState& s = s_;
+    s.tab = tab;
+
+    // ---- transport / readout
+    const auto& tr = glue.transport();
+    s.bpm   = bus.get(ParamId::SessionBpm);
+    s.tsNum = tr.tsNumerator();
+    s.tsDen = tr.tsDenominator();
+    const double sr = glue.sampleRate() > 0 ? glue.sampleRate() : 48000.0;
+    const double beatSamples = sr * 60.0 / std::max(1.0, s.bpm) * 4.0 / std::max(1, s.tsDen);
+    const double pos = static_cast<double>(tr.positionSamples());
+    const double beats = pos / beatSamples;
+    s.bar  = static_cast<int>(beats / std::max(1, s.tsNum)) + 1;
+    s.beat = static_cast<int>(std::fmod(beats, std::max(1, s.tsNum))) + 1;
+    s.tick = static_cast<int>((beats - std::floor(beats)) * 960.0);
+    const auto st = tr.state();
+    s.playing   = st == hem::Transport::State::Playing || st == hem::Transport::State::Recording;
+    s.recording = st == hem::Transport::State::Recording;
+
+    // ---- meters: peak hold with a ~0.3 s fall
+    const float fall = static_cast<float>(std::exp(-std::max(0.0, dt) / 0.30));
+    auto& m = glue.meters();
+    const auto follow = [&](float& shown, std::atomic<float>& src) {
+        const float v = EngineGlue::LevelMeters::take(src);
+        shown = std::max(v, shown * fall);
+    };
+    follow(s.masterL, m.masterL);
+    follow(s.masterR, m.masterR);
+    for (std::size_t i = 0; i < s.strip.size(); ++i) follow(s.strip[i], m.strip[i]);
+
+    // ---- tracks (Tab 1 lanes, Tab 2 names)
+    auto& tl = glue.timeline();
+    const double viewSamples = beatSamples * std::max(1, s.tsNum) * s.viewBars;
+    s.tracks.clear();
+    for (int i = 0; i < std::min(tl.numTracks(), layout::kArrTrackRows); ++i) {
+        const auto& t = tl.track(i);
+        FaceState::TrackRow row;
+        row.name = t.name();
+        for (const auto& c : t.clips()) {
+            if (!c.source || c.source->channels.empty()) continue;
+            const auto& pl = c.clip.placement();
+            FaceState::Clip fc;
+            fc.start = static_cast<double>(pl.timelineStartSamples) / viewSamples;
+            fc.end   = static_cast<double>(pl.timelineStartSamples + pl.lengthSamples) / viewSamples;
+            if (fc.start >= 1.0) continue;
+            const int bins = std::clamp(static_cast<int>((std::min(fc.end, 1.0) - fc.start) * 250.0), 8, 250);
+            fc.peaks = peaksOf(c.source->channels[0], static_cast<std::size_t>(std::max<std::int64_t>(0, pl.sourceOffsetSamples)),
+                               static_cast<std::size_t>(std::max<std::int64_t>(0, pl.lengthSamples)), bins);
+            row.clips.push_back(std::move(fc));
+        }
+        s.tracks.push_back(std::move(row));
+    }
+    s.selectedTrack = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Session_SelectedTrack))), 0, kMixerChannels - 1);
+    s.playhead = (s.playing || pos > 0) ? std::fmod(pos, viewSamples) / viewSamples : -1.0;
+
+    s.riffPeaks.clear();
+    s.inputName.clear();
+    if (tl.numTracks() > 0) {
+        const auto& t0 = tl.track(0);
+        for (const auto& c : t0.clips()) {
+            if (!c.source || c.source->channels.empty()) continue;
+            const auto& pl = c.clip.placement();
+            s.riffPeaks = peaksOf(c.source->channels[0], static_cast<std::size_t>(std::max<std::int64_t>(0, pl.sourceOffsetSamples)),
+                                  static_cast<std::size_t>(std::max<std::int64_t>(0, pl.lengthSamples)), 150);
+            s.inputName = c.clip.name();
+            break;
+        }
+    }
+    s.inputPeaks = s.riffPeaks;
+
+    // ---- insert names
+    const auto nameOf = [](const hem::vst::InsertChain& ch, int slot) -> std::string {
+        const auto* p = ch.plugin(slot);
+        return p ? p->name() : std::string();
+    };
+    for (int i = 0; i < 6; ++i)
+        s.inserts[static_cast<std::size_t>(i)] = nameOf(glue.channelInserts(s.selectedTrack), i);
+    for (int i = 0; i < 6; ++i)
+        s.masterInserts[static_cast<std::size_t>(i)] = nameOf(glue.masterInserts(), i);
+    const int bank = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Mixer_BankSelect))), 0, kMixerBanks - 1);
+    for (int ch = 0; ch < 8; ++ch) {
+        const int strip = bank * kMixerVisibleStrips + ch;
+        auto& nm = s.stripNames[static_cast<std::size_t>(ch)];
+        auto& ins = s.stripInserts[static_cast<std::size_t>(ch)];
+        ins = {};
+        if (strip == kMixerStripBeatBus)          nm = "BEAT BUS";
+        else if (strip == kMixerStripReverbReturn) nm = "REVERB A";
+        else if (strip == kMixerStripDelayReturn)  nm = "DELAY B";
+        else if (strip >= kMixerStrips)            nm.clear();
+        else {
+            nm = strip < tl.numTracks() ? tl.track(strip).name() : "CH " + std::to_string(strip + 1);
+            int k = 0;
+            for (int i = 0; i < 6 && k < 3; ++i) {
+                std::string n = nameOf(glue.channelInserts(strip), i);
+                if (!n.empty()) ins[static_cast<std::size_t>(k++)] = std::move(n);
+            }
+        }
+    }
+
+    // ---- forger
+    auto& fb = glue.forgeBench();
+    s.rootText.clear();
+    s.forgePeaks.clear();
+    for (int i = 0; i < 4; ++i) {
+        s.layerLoaded[static_cast<std::size_t>(i)] = fb.hasLayer(i);
+        if (s.rootText.empty() && fb.rootHz(i) > 0.0f) s.rootText = "ROOT: " + noteName(fb.rootHz(i));
+        if (s.forgePeaks.empty() && fb.hasLayer(i)) {
+            const auto& raw = fb.rawLayer(i);
+            s.forgePeaks = peaksOf(raw, 0, raw.size(), 160);
+        }
+    }
+
+    // ---- beat position
+    if (s.playing) {
+        const int res = static_cast<int>(std::lround(bus.get(ParamId::Beat_StepResolution)));
+        const double stepSamples = beatSamples / 4.0 * (res <= 0 ? 2.0 : (res >= 2 ? 0.5 : 1.0));
+        const int len = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Beat_PatternLength))), 8, kBeatSteps);
+        s.playStep = static_cast<int>(pos / stepSamples) % len;
+    } else {
+        s.playStep = -1;
+    }
+
+    // ---- ACE-Step
+    auto& aj = glue.aceJobs();
+    s.aceBusy = aj.busy();
+    s.aceProgress = aj.progress();
+    for (int i = 0; i < 13; ++i) {
+        const auto& stem = aj.stem(i);
+        // The plate prints the row numbers, so drop the "01 " in front.
+        std::string nm = hem::ai::AceJobs::stemName(i);
+        if (nm.size() > 3 && nm[2] == ' ') nm = nm.substr(3);
+        s.stemNames[static_cast<std::size_t>(i)] = nm;
+        s.stemState[static_cast<std::size_t>(i)] =
+            stem.state == hem::ai::AceJobs::State::Working ? 1 :
+            stem.state == hem::ai::AceJobs::State::Ready   ? 2 :
+            stem.state == hem::ai::AceJobs::State::Failed  ? 3 : 0;
+    }
+    if (s.lyrics.empty())
+        s.lyrics = {{"Intro - Solo Banjo Riff", ""}, {"Verse 1", ""}, {"Hook / Chorus", ""}, {"Verse 2", ""}, {"Outro", ""}};
+}
+
+} // namespace hem::ui

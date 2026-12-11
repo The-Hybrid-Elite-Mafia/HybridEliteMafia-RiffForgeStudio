@@ -154,14 +154,20 @@ void gate_AceStudioStems() {
           "ACE IMPORT ALL: the other 11 stems each land on their own track (nothing imported twice)",
           std::to_string(glue.timeline().numTracks() - tracksBefore) + " new tracks");
 
-    // STEM BANK: the same rows show stems 8-13.
-    const ControlDecl* row1 = named("Ace.Stem1.Fader");
-    const ParamId bank1 = resolveParam(*row1, bus);
-    clickOn(bus, named("Ace.StemBank.Select8to13"));
-    const ParamId bank2 = resolveParam(*row1, bus);
-    check(bank1 == ParamId::Ace_Stem1_Fader && bank2 == ParamId::Ace_Stem8_Fader &&
-          resolveParam(*named("Ace.Stem7.Fader"), bus) == ParamId::None,
-          "ACE STEM BANK: the rows switch to stems 8-13 (row 7 empty in bank 2)");
+    // All 13 stem rows are on the plate at once: row N drives stem N.
+    bool rowsOk = true;
+    std::string bad;
+    for (int i = 0; i < 13; ++i) {
+        const ControlDecl* f = named("Ace.Stem" + std::to_string(i + 1) + ".Fader");
+        const ControlDecl* m = named("Ace.Stem" + std::to_string(i + 1) + ".Import");
+        const ParamId wantF = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Fader) + i * 2);
+        const ParamId wantI = static_cast<ParamId>(static_cast<int>(ParamId::Ace_Stem1_Import) + i * 2);
+        if (!f || !m || resolveParam(*f, bus) != wantF || resolveParam(*m, bus) != wantI) {
+            rowsOk = false;
+            bad += " row " + std::to_string(i + 1);
+        }
+    }
+    check(rowsOk, "ACE STEM MATRIX: all 13 rows are on screen, each row drives its own stem", bad);
     fa::remove();
 }
 

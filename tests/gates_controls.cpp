@@ -392,8 +392,9 @@ void gate_Mixer_BanksAndInspector() {
     const ControlDecl* mute = byName("Track.Mute");
     const ControlDecl* sendA = byName("Track.SendA.Reverb");
     in.press(Tab::ArrangeRiffLab, cx(*mute), cy(*mute)); in.release();
+    // Send A is a slider in the ACE box: drag it 40 % of its travel.
     in.press(Tab::ArrangeRiffLab, cx(*sendA), cy(*sendA));
-    in.move(cx(*sendA), cy(*sendA) - 80);
+    in.move(cx(*sendA) + 0.4 * controlTravelPx(*sendA), cy(*sendA));
     in.release();
     check(bus.get(mixerParam(3, MixerField::Mute)) == 1.0f &&
           std::fabs(bus.get(mixerParam(3, MixerField::AuxA)) - 0.4f) < 1e-4f &&
@@ -433,7 +434,9 @@ void gate_Renderer_ShowsTheValue() {
                 const auto pa = a.getPixel(x, y), pb = b.getPixel(x, y);
                 if (pa.r == pb.r && pa.g == pb.g && pa.b == pb.b) continue;
                 ++diff;
-                const auto& rc = c->rect;
+                // The control's own art: its rect plus the value arc /
+                // cap overhang around it.
+                const Rect rc = Renderer::artBounds(*c);
                 if (x < rc.x || x >= rc.x + rc.w || y < rc.y || y >= rc.y + rc.h) ++outside;
             }
         check(diff > 20 && outside == 0,

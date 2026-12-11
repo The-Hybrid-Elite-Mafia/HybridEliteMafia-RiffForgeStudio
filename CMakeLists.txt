@@ -112,6 +112,9 @@ add_library(hem_core STATIC
     src/ui/PixelBuffer.cpp
     src/ui/HitTest.cpp
     src/ui/Renderer.cpp
+    src/ui/ImageOps.cpp
+    src/ui/FaceOverlay.cpp
+    src/ui/FaceFeed.cpp
     src/ui/EngineGlue.cpp
 
     src/audio/AudioIo.cpp

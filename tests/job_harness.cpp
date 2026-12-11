@@ -69,8 +69,11 @@ namespace {
 // The table the harness was written against. A change to the manifest must
 // come with a change here (and new job checks).
 // ---------------------------------------------------------------------------
-constexpr std::size_t kExpectedPlacements = 520;
-constexpr std::size_t kExpectedParams     = 363;
+// Dec 2026 faceplate: the ACE-Step stem matrix shows all 13 rows at once
+// (Steven's plate), so the 2 bank buttons went and stems 8-13 got their own
+// fader + IMPORT: +10 placements, +11 parameters (12 new, bank select gone).
+constexpr std::size_t kExpectedPlacements = 530;
+constexpr std::size_t kExpectedParams     = 374;
 
 // Fixed thresholds (written before the first run; never loosened).
 constexpr double kSameDb        = -100.0;   // two renders this close = the same sound
@@ -2650,6 +2653,22 @@ Family famAce(const Ctl& c) {
                   s.pos[i].label + ": row 1 imports stem " + std::to_string(row + 1) + " (" + hem::ai::AceJobs::stemName(row) + ")");
             }
             return q.out("STEM BANK: the 7 on-screen rows switch between stems 1-7 and 8-13");
+        };
+    } else if (n == "Ace.Stem13.Import") {
+        // Row 13 is the Full Mixdown Reference: the song itself, no extract.
+        f.probe.fixture = "song made by the stand-in server; row 13's IMPORT";
+        f.probe.setup = [](Rig& r) { aceLaunch(r); };
+        f.probe.afterAct = [](Rig& r) { aceSettleAll(r); };
+        f.probe.seconds = 0.8;
+        f.probe.collect = [](Rig& r, Obs& o) { o.str["body"] = hem::test::fakeace::lastBody(); o.num["tracks"] = r.glue->timeline().numTracks(); };
+        f.verify = [](Sweep& s) {
+            Req q; auto& p = s.pressed();
+            q(field(p.str["body"], "task_type") != "extract", "no extract task: the song is imported as it is");
+            q(p.num["tracks"] == 1, "one track imported");
+            q(std::fabs(cents(pitchRange(p.a.mono(), 0.2, 0.6, 80, 1000), 220.0)) < 5.0, "the imported audio is the server's song (220 Hz)");
+            q(soundStart(p.a.mono(), 0.0, 0.5, 0.1) < 0.01, "it sits at Bar 1");
+            q(s.notPressed().num["tracks"] == 0, "nothing imported without the press");
+            return q.out("MIXDOWN IMPORT: row 13 puts the whole generated song on a track at Bar 1");
         };
     } else if (n.rfind("Ace.Stem", 0) == 0 && n.find(".Import") != std::string::npos) {
         const int row = std::atoi(n.c_str() + 8) - 1;

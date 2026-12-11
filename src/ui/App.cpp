@@ -6,6 +6,7 @@
 #include "ui/GpuCompositor.hpp"
 #include "ui/HitTest.hpp"
 #include "ui/PianoRollView.hpp"
+#include "ui/FaceFeed.hpp"
 #include "ui/Theme.hpp"
 #include "audio/AudioIo.hpp"
 #include "audio/DeviceManager.hpp"
@@ -60,6 +61,7 @@ struct App::Impl {
     bool                        showDevicePanel = false;
     hem::ui::ControlInput       input{bus};
     hem::ui::PianoRollEditor    roll;           // Tab 4 note grid
+    hem::ui::FaceFeed           face;           // readouts, meters, names on the plates
     bool                        rollDrag = false;
     bool                        prevMouseDown = false;
     bool                        prevRightDown = false;
@@ -355,6 +357,10 @@ int App::run() {
                                       tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,
                                       impl_->ops);
         }
+        // The live faceplate: tab labels, readouts, meters, lanes, names.
+        impl_->face.update(*impl_->glue, impl_->bus, impl_->currentTab,
+                           impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
+        hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
         if (impl_->useGpu) {
             // GPU: the graphics card assembles the picture from art it
             // already holds; only the list of quads is sent.
@@ -410,7 +416,50 @@ int App::run() {
                 }
             }
         }
+        // Plate hotspots that are not engine parameters: the page tabs, the
+        // browser tabs, picking a track, the mixer's < BANK > arrows, and the
+        // VU window (audio device settings).
+        bool usedHotspot = false;
         if (down && !impl_->prevMouseDown) {
+            const int ix = static_cast<int>(cx), iy = static_cast<int>(cy);
+            const hem::ui::Tab all[] = {
+                hem::ui::Tab::ArrangeRiffLab, hem::ui::Tab::ConsoleMixer,
+                hem::ui::Tab::InstrumentForge, hem::ui::Tab::BeatPianoRoll,
+                hem::ui::Tab::AceStepStudio};
+            bool used = true;
+            if (const int t = hem::ui::tabHit(impl_->currentTab, ix, iy); t >= 0) {
+                impl_->currentTab = all[t];
+            } else if (hem::ui::audioPanelHit(impl_->currentTab, ix, iy)) {
+                impl_->showDevicePanel = !impl_->showDevicePanel;
+            } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::browserTabHit(ix, iy) >= 0) {
+                impl_->face.state().browserTab = hem::ui::browserTabHit(ix, iy);
+                if (impl_->face.state().browserTab == 2 && !impl_->scan && !impl_->scanJob.valid())
+                    impl_->scanJob = startScan(false);
+            } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::trackRowHit(ix, iy) >= 0) {
+                const int row = hem::ui::trackRowHit(ix, iy);
+                if (row < impl_->glue->timeline().numTracks())
+                    impl_->bus.set(hem::ui::ParamId::Session_SelectedTrack, static_cast<float>(row));
+            } else if (impl_->currentTab == hem::ui::Tab::ConsoleMixer && hem::ui::bankArrowHit(ix, iy) >= 0) {
+                const int b = static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Mixer_BankSelect)));
+                const int nb = std::clamp(b + (hem::ui::bankArrowHit(ix, iy) == 0 ? -1 : 1), 0, hem::ui::kMixerBanks - 1);
+                impl_->bus.set(hem::ui::ParamId::Mixer_BankSelect, static_cast<float>(nb));
+            } else {
+                used = false;
+            }
+            usedHotspot = used;
+        }
+        // The browser's list: VST3 plugins once scanned.
+        {
+            auto& items = impl_->face.state().browserItems;
+            items.clear();
+            if (impl_->face.state().browserTab == 2 && impl_->scan)
+                for (const auto& p : impl_->scan->plugins()) items.push_back(p.name);
+            else if (impl_->face.state().browserTab != 2)
+                for (int t = 0; t < impl_->glue->timeline().numTracks(); ++t)
+                    for (const auto& c : impl_->glue->timeline().track(t).clips())
+                        items.push_back(c.clip.name());
+        }
+        if (down && !impl_->prevMouseDown && !usedHotspot) {
             impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
             if (!impl_->rollDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
         } else if (down) {
@@ -454,66 +503,10 @@ int App::run() {
             ImVec2(static_cast<float>(winW), static_cast<float>(winH)));
         ImGui::End();
 
-        // Tab-switch bar.
-        ImGui::SetNextWindowPos(ImVec2(10, 10));
-        ImGui::SetNextWindowBgAlpha(0.35f);
-        ImGui::Begin("Tabs", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize |
-                     ImGuiWindowFlags_NoMove);
-        const char* names[] = {"Arrange", "Mixer", "Instrument", "Beat", "ACE-Step"};
-        const hem::ui::Tab all[] = {
-            hem::ui::Tab::ArrangeRiffLab, hem::ui::Tab::ConsoleMixer,
-            hem::ui::Tab::InstrumentForge, hem::ui::Tab::BeatPianoRoll,
-            hem::ui::Tab::AceStepStudio};
-        for (int i = 0; i < 5; ++i) {
-            if (i > 0) ImGui::SameLine();
-            if (ImGui::Button(names[i])) impl_->currentTab = all[i];
-        }
-        ImGui::SameLine();
-        if (ImGui::Button("Audio Device")) impl_->showDevicePanel = !impl_->showDevicePanel;
-        ImGui::SameLine();
-        ImGui::Text("UI %s  build %.2f ms  frame %.1f ms (%.0f fps)  [F8 switch]",
-                    impl_->useGpu ? "GPU" : "CPU", impl_->buildMsAvg, impl_->frameMsAvg,
-                    impl_->frameMsAvg > 0.0 ? 1000.0 / impl_->frameMsAvg : 0.0);
-        ImGui::End();
-
         if (impl_->showDevicePanel && impl_->devices)
             drawDevicePanel();
         if (impl_->pickerOpen)
             drawPluginPicker();
-
-        // Names of the plugins in the Track Inspector's slots, on the slots.
-        if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab) {
-            const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
-                                      0, hem::ui::kMixerChannels - 1);
-            auto& chain = impl_->glue->channelInserts(ch);
-            std::size_t nDecl = 0;
-            const auto* decl = hem::ui::controlManifest(nDecl);
-            auto* dl = ImGui::GetForegroundDrawList();
-            const float sx = static_cast<float>(winW) / hem::ui::kCanvasWidth;
-            const float sy = static_cast<float>(winH) / hem::ui::kCanvasHeight;
-            for (std::size_t i = 0; i < nDecl; ++i) {
-                const auto& d = decl[i];
-                if (d.tab != hem::ui::Tab::ArrangeRiffLab) continue;
-                const int slot = static_cast<int>(d.param) - static_cast<int>(hem::ui::ParamId::Track_Vst3Slot1);
-                if (slot < 0 || slot >= hem::vst::InsertChain::kSlotCount) continue;
-                const auto* pl = chain.plugin(slot);
-                const std::string label = pl ? pl->name() : std::string("+ add plugin");
-                dl->AddText(ImVec2(static_cast<float>(d.rect.x + 8) * sx,
-                                   static_cast<float>(d.rect.y + d.rect.h / 2 - 7) * sy),
-                            pl ? IM_COL32(0, 240, 255, 255) : IM_COL32(120, 130, 145, 255), label.c_str());
-            }
-        }
-
-        // ACE-Step progress while a song or stem is being made.
-        if (impl_->glue->aceJobs().busy()) {
-            ImGui::SetNextWindowPos(ImVec2(static_cast<float>(winW) - 330.0f, static_cast<float>(winH) - 44.0f));
-            ImGui::SetNextWindowBgAlpha(0.7f);
-            ImGui::Begin("ACE progress", nullptr,
-                         ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove);
-            ImGui::ProgressBar(impl_->glue->aceJobs().progress(), ImVec2(300.0f, 0.0f), "ACE-Step working...");
-            ImGui::End();
-        }
 
         // Status strip.
         if (!impl_->statusLine.empty()) {

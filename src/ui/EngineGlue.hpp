@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/SnapshotCell.hpp"
+#include <array>
+#include <atomic>
 #include "ui/ParamBus.hpp"
 #include "daw/Timeline.hpp"
 #include "daw/RiffLab.hpp"
@@ -92,6 +94,19 @@ public:
     hem::ai::TagSet&             aceTags()         noexcept { return aceTags_; }
     // ACE-Step Studio background jobs (song + stems). UI thread.
     hem::ai::AceJobs&            aceJobs()         noexcept { return aceJobs_; }
+
+    // Peak levels for the faceplate meters. The audio thread raises them
+    // (post-fader per mixer strip, master after the limiter); the UI takes
+    // and clears them each frame. Lock-free; one writer, one reader.
+    struct LevelMeters {
+        std::array<std::atomic<float>, kMixerStrips> strip{};
+        std::atomic<float> masterL{0.0f}, masterR{0.0f};
+        static void raise(std::atomic<float>& a, float v) noexcept {
+            if (v > a.load(std::memory_order_relaxed)) a.store(v, std::memory_order_relaxed);
+        }
+        static float take(std::atomic<float>& a) noexcept { return a.exchange(0.0f, std::memory_order_relaxed); }
+    };
+    LevelMeters&                 meters()          noexcept { return meters_; }
     // Master-bus VST3 insert rack (6 slots): HEM Twin Bus, HEM Step EQ
     // 5500, third-party effects. Edited on the UI thread; the audio thread
     // runs it through masterInserts().process(). Live monitoring only --
@@ -203,6 +218,7 @@ public:
     AudioParams audioSnapshot() const noexcept;
 
 private:
+    LevelMeters meters_;
     void publishBeatPattern();
     void syncKeyboard(ParamBus& bus);
     void syncBeat(ParamBus& bus);

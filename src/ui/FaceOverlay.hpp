@@ -1,0 +1,88 @@
+#pragma once
+
+// The live parts of each faceplate that are not knobs or buttons: page
+// tabs, the top readout window (BPM, time, key, grid), VU meters and LED
+// ladders, track lanes with clip waveforms, the riff editor waveform,
+// insert-slot names, the forger's root-note display, the Beat Forge lane
+// names and play position, the ACE-Step lyric script, stem rows and
+// progress bar.
+//
+// FaceState is a plain snapshot the window fills from the engine once per
+// frame, so this file has no engine dependencies and draws the same thing
+// in tests as on screen.
+
+#include "ui/ControlManifest.hpp"
+#include "ui/Renderer.hpp"
+
+#include <array>
+#include <string>
+#include <vector>
+
+namespace hem::ui {
+
+struct FaceState {
+    Tab   tab = Tab::ArrangeRiffLab;
+
+    // Top readout window.
+    double bpm = 120.0;
+    int    tsNum = 4, tsDen = 4;
+    int    bar = 1, beat = 1, tick = 0;
+    bool   playing = false, recording = false;
+
+    // Meter levels, linear peak 0..1+ (already smoothed by the caller).
+    float masterL = 0.0f, masterR = 0.0f;
+    std::array<float, kMixerStrips> strip{};
+
+    // Tab 1
+    struct Clip { double start = 0.0, end = 0.0; std::vector<float> peaks; };   // start/end: 0..1 of the view
+    struct TrackRow { std::string name; std::vector<Clip> clips; };
+    std::vector<TrackRow> tracks;
+    int    selectedTrack = 0;
+    double playhead = -1.0;            // 0..1 of the view, < 0 = hidden
+    int    viewBars = 13;              // bars shown across the lanes
+    std::vector<float> riffPeaks;      // track 1, for the Riff Repair editor
+    std::array<std::string, 6> inserts;  // selected track's VST3 slots ("" = empty)
+    int    browserTab = 2;             // 0 SFZ, 1 SPLICE, 2 VST3
+    std::vector<std::string> browserItems;
+
+    // Tab 2
+    std::array<std::string, 8> stripNames;
+    std::array<std::array<std::string, 3>, 8> stripInserts;
+    std::array<std::string, 6> masterInserts;
+
+    // Tab 3
+    std::string rootText;              // "ROOT: D3 (146.8 Hz)" or ""
+    std::vector<float> forgePeaks;
+    std::array<bool, 4> layerLoaded{};
+
+    // Tab 4
+    int playStep = -1;                 // step the Beat Forge is on, -1 stopped
+
+    // Tab 5
+    std::string aceServer = "127.0.0.1:8001";
+    bool   aceBusy = false;
+    float  aceProgress = 0.0f;
+    std::string aceStatus;
+    std::vector<float> inputPeaks;
+    std::string inputName;
+    std::vector<std::pair<std::string, std::string>> lyrics;   // section, text
+    std::array<int, 13> stemState{};   // 0 empty, 1 working, 2 ready, 3 failed
+    std::array<std::string, 13> stemNames;
+};
+
+// Append the live parts of `s.tab` on top of the controls.
+void appendFace(const Renderer& r, const FaceState& s, const ParamBus& bus, std::vector<DrawOp>& out);
+
+// Glow frames the overlay needs, prepared with the rest of the art.
+// (Called by Renderer; listed here so both agree on the sizes.)
+std::vector<Rect> faceGlowRects();
+
+// Where the window should treat a click as a page change, a browser tab,
+// a track pick, or a bank step: index of the hit or -1.
+int  tabHit(Tab current, int x, int y) noexcept;
+int  browserTabHit(int x, int y) noexcept;
+int  trackRowHit(int x, int y) noexcept;
+int  bankArrowHit(int x, int y) noexcept;       // -1 none, 0 left, 1 right
+bool audioPanelHit(Tab current, int x, int y) noexcept;
+
+} // namespace hem::ui

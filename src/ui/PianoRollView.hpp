@@ -18,12 +18,14 @@ class ParamBus;
 // moves it by an octave) across the whole roll loop in 1/16 columns.
 class PianoRollEditor {
 public:
-    static constexpr int kKeyColX = 60;
-    static constexpr int kGridX   = 100;
-    static constexpr int kGridY   = 732;
-    static constexpr int kGridW   = 1360;
+    // Inside the PIANO ROLL EDITOR window of the Beat & Piano Roll plate
+    // (96,644 .. 1680,915): key column, 24 rows, velocity lane below.
+    static constexpr int kKeyColX = 104;
+    static constexpr int kGridX   = 150;
+    static constexpr int kGridY   = 652;
+    static constexpr int kGridW   = 1520;
     static constexpr int kRows    = 24;
-    static constexpr int kRowH    = 11;
+    static constexpr int kRowH    = 10;
     static constexpr int kGridH   = kRows * kRowH;
     static constexpr int kStepTicks = hem::midi::kTicksPerQuarter / 4;   // 1/16
 
