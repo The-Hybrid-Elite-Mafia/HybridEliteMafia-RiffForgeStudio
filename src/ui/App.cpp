@@ -15,6 +15,7 @@
 #include "project/FileDialogs.hpp"
 #include "project/AudioFileRead.hpp"
 #include "ai/AceStepLocalBridge.hpp"
+#include "ai/ArrangerSession.hpp"
 #include "ui/FaceLayout.hpp"
 #include "vst/Vst3Plugin.hpp"
 #include "vst/Vst3Scanner.hpp"
@@ -105,6 +106,13 @@ struct App::Impl {
     int                         aceOnline = 0;
     // The lyric typing box's text buffer (ImGui edits it in place).
     std::vector<char>           lyricBuf;
+
+    // AI ARRANGER (F9 or its button on the BEAT & PIANO ROLL page): talks
+    // to Ollama on this computer only; changes wait for KEEP / DISCARD.
+    hem::ai::ArrangerSession    arranger;
+    bool                        arrangerOpen = false;
+    bool                        prevF9 = false;
+    std::vector<char>           arrPrompt = std::vector<char>(4096, '\0');
 };
 
 namespace {
@@ -303,6 +311,118 @@ void App::drawLyricEditor(int winW, int winH) {
     ImGui::PopStyleColor(4);
 }
 
+void App::arrangerFrame() {
+    auto ev = impl_->arranger.poll();
+    using K = hem::ai::ArrangerSession::Event::Kind;
+    if (ev.kind == K::Proposal) {
+        // Put the proposal into the project so it plays right away.
+        const auto& p = impl_->arranger.proposal();
+        impl_->glue->setPianoRoll(p.roll);
+        impl_->glue->setBeatPattern(p.beat);
+    }
+    if (ev.kind != K::None) impl_->statusLine = std::move(ev.message);
+}
+
+void App::drawArranger() {
+    using Phase = hem::ai::ArrangerSession::Phase;
+    auto& ar = impl_->arranger;
+    const ImVec2 disp = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize(ImVec2(std::max(440.0f, disp.x * 0.32f), std::max(420.0f, disp.y * 0.62f)), ImGuiCond_Appearing);
+    ImGui::SetNextWindowPos(ImVec2(disp.x - 20.0f, disp.y * 0.12f), ImGuiCond_Appearing, ImVec2(1.0f, 0.0f));
+    if (!ImGui::Begin("HEM AI ARRANGER###arranger", &impl_->arrangerOpen, ImGuiWindowFlags_NoCollapse)) {
+        ImGui::End();
+        return;
+    }
+    const ImVec4 cyan(0.0f, 0.94f, 1.0f, 1.0f), amber(1.0f, 0.55f, 0.0f, 1.0f), grey(0.62f, 0.66f, 0.72f, 1.0f);
+
+    // Server line.
+    const int on = ar.online();
+    ImGui::TextColored(grey, "Ollama on this computer (%s:%d):", ar.host().c_str(), ar.port());
+    ImGui::SameLine();
+    if (ar.refreshing())      ImGui::TextColored(grey, "checking...");
+    else if (on == 1)         ImGui::TextColored(cyan, "RUNNING");
+    else if (on == 0)         ImGui::TextColored(amber, "NOT RUNNING");
+    else                      ImGui::TextColored(grey, "not checked");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Check again")) ar.refreshModels();
+
+    // Model picker.
+    const auto& models = ar.models();
+    if (models.empty()) {
+        ImGui::TextColored(amber, on == 1 ? "Ollama has no models installed." : "Start Ollama, then press Check again.");
+    } else {
+        ImGui::SetNextItemWidth(-1.0f);
+        if (ImGui::BeginCombo("##model", ar.model().empty() ? "pick a model" : ar.model().c_str())) {
+            for (const auto& m : models)
+                if (ImGui::Selectable(m.c_str(), m == ar.model())) ar.setModel(m);
+            ImGui::EndCombo();
+        }
+    }
+    ImGui::Separator();
+
+    // The request.
+    ImGui::TextColored(grey, "Tell it what to change in the piano roll and the beat:");
+    const bool idle = ar.phase() == Phase::Idle;
+    ImGui::BeginDisabled(!idle);
+    ImGui::InputTextMultiline("##arrprompt", impl_->arrPrompt.data(), impl_->arrPrompt.size(),
+                              ImVec2(-1.0f, ImGui::GetTextLineHeight() * 5.0f));
+    const bool canSend = idle && !ar.model().empty() && impl_->arrPrompt[0] != '\0';
+    ImGui::BeginDisabled(!canSend);
+    if (ImGui::Button("SEND", ImVec2(120.0f, 0.0f))) {
+        std::string st;
+        const hem::ai::ArrangeState now{impl_->glue->pianoRoll(), impl_->glue->beatPattern()};
+        ar.ask(std::string(impl_->arrPrompt.data()), now,
+               static_cast<double>(impl_->bus.get(hem::ui::ParamId::SessionBpm)), st);
+        impl_->statusLine = std::move(st);
+    }
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+
+    // Working / waiting for KEEP or DISCARD.
+    if (ar.phase() == Phase::Thinking) {
+        ImGui::SameLine();
+        ImGui::TextColored(cyan, "Thinking... %.0f s", ar.thinkingSeconds());
+    }
+    if (!ar.lastReply().empty()) {
+        ImGui::Separator();
+        ImGui::TextColored(cyan, "AI:");
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(ar.lastReply().c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!ar.lastChange().empty()) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(amber, "%s", ar.lastChange().c_str());
+        ImGui::PopTextWrapPos();
+    }
+    if (!ar.lastWarnings().empty() &&
+        ImGui::TreeNode("##warn", "%d part(s) of the AI's answer were fixed or thrown out",
+                        static_cast<int>(ar.lastWarnings().size()))) {
+        for (const auto& w : ar.lastWarnings()) ImGui::BulletText("%s", w.c_str());
+        ImGui::TreePop();
+    }
+    if (ar.phase() == Phase::Previewing) {
+        ImGui::Separator();
+        ImGui::TextColored(grey, "Playing the AI's change now. Keep it?");
+        if (ImGui::Button("KEEP", ImVec2(140.0f, 0.0f))) {
+            impl_->statusLine = ar.keep();
+            impl_->arrPrompt[0] = '\0';
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("DISCARD", ImVec2(140.0f, 0.0f))) {
+            const hem::ai::ArrangeState now{impl_->glue->pianoRoll(), impl_->glue->beatPattern()};
+            impl_->statusLine = ar.discard(now);
+            impl_->glue->setPianoRoll(ar.before().roll);
+            impl_->glue->setBeatPattern(ar.before().beat);
+        }
+    }
+    ImGui::Separator();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(grey, "Changes the piano roll notes and the Beat Forge pads only. Nothing leaves this computer.");
+    ImGui::PopTextWrapPos();
+    ImGui::End();
+}
+
 void App::drawPluginPicker() {
     // Centred, sized to the window, in the HEM colours.
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
@@ -489,7 +609,14 @@ int App::run() {
         // Top-strip file ops: BOUNCE MASTER / SAVE / OPEN / NEW / IMPORT.
         auto cmd = hem::project::dispatchFileCommands(
             *impl_->glue, impl_->bus, impl_->projectDir);
-        if (!cmd.empty()) impl_->statusLine = std::move(cmd);
+        if (!cmd.empty()) {
+            impl_->statusLine = std::move(cmd);
+            // NEW / OPEN replaced the project under a waiting AI change.
+            if (impl_->arranger.phase() == hem::ai::ArrangerSession::Phase::Previewing &&
+                !hem::ai::sameState({impl_->glue->pianoRoll(), impl_->glue->beatPattern()},
+                                    impl_->arranger.proposal()))
+                impl_->statusLine = impl_->arranger.abandon();
+        }
         if (auto st = impl_->glue->takeStatus(); !st.empty()) impl_->statusLine = std::move(st);
 
         // Auto-commit live take on REC -> any-other-state transition.
@@ -502,6 +629,15 @@ int App::run() {
         const bool f8 = glfwGetKey(impl_->window, GLFW_KEY_F8) == GLFW_PRESS;
         if (f8 && !impl_->prevF8 && impl_->gpu.ready()) impl_->useGpu = !impl_->useGpu;
         impl_->prevF8 = f8;
+
+        // F9 opens / closes the AI ARRANGER.
+        const bool f9 = glfwGetKey(impl_->window, GLFW_KEY_F9) == GLFW_PRESS;
+        if (f9 && !impl_->prevF9) {
+            impl_->arrangerOpen = !impl_->arrangerOpen;
+            if (impl_->arrangerOpen && impl_->arranger.online() != 1) impl_->arranger.refreshModels();
+        }
+        impl_->prevF9 = f9;
+        arrangerFrame();
 
         // Build the current tab's frame.
         const auto t0 = std::chrono::steady_clock::now();
@@ -722,6 +858,26 @@ int App::run() {
             drawPluginPicker();
         if (impl_->currentTab == hem::ui::Tab::AceStepStudio)
             drawLyricEditor(winW, winH);
+        if (impl_->currentTab == hem::ui::Tab::BeatPianoRoll && !impl_->arrangerOpen) {
+            // The way in: a live button in the empty space right of the
+            // PIANO ROLL EDITOR title (canvas x 450..770, y 596..632).
+            const float sx = static_cast<float>(winW) / static_cast<float>(hem::ui::kCanvasWidth);
+            const float sy = static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight);
+            ImGui::SetNextWindowPos(ImVec2(450.0f * sx, 614.0f * sy), ImGuiCond_Always, ImVec2(0.0f, 0.5f));
+            ImGui::SetNextWindowBgAlpha(0.0f);
+            ImGui::Begin("##arrbtn", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBackground);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.086f, 0.102f, 0.125f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.0f, 0.94f, 1.0f, 1.0f));
+            if (ImGui::Button("AI ARRANGER  (F9)")) {
+                impl_->arrangerOpen = true;
+                if (impl_->arranger.online() != 1) impl_->arranger.refreshModels();
+            }
+            ImGui::PopStyleColor(2);
+            ImGui::End();
+        }
+        if (impl_->arrangerOpen)
+            drawArranger();
 
         // Status strip.
         if (!impl_->statusLine.empty()) {

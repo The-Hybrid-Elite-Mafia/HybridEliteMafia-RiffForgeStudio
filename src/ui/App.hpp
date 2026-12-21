@@ -43,6 +43,8 @@ private:
     void drawPluginPicker();  // the VST3 plugin list for a Track Inspector slot
     void drawLyricEditor(int winW, int winH);   // ACE-Step LYRIC SCRIPT EDITOR typing box
     void applyHemStyle();     // HEM colours + Rajdhani font for the pop-up windows
+    void drawArranger();      // the AI ARRANGER window (local Ollama, KEEP / DISCARD)
+    void arrangerFrame();     // collect AI answers, put proposals into the project
 
     struct Impl;
     std::unique_ptr<Impl> impl_;
