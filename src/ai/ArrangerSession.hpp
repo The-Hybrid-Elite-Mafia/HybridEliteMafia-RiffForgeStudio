@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ai/ArrangerEdit.hpp"
+#include "ai/ClaudeCodeClient.hpp"
 #include "ai/OllamaClient.hpp"
 
 #include <atomic>
@@ -25,6 +26,12 @@ class ArrangerSession {
 public:
     enum class Phase { Idle, Thinking, Previewing };
 
+    // Which AI answers. Ollama (default) runs on this PC, offline.
+    // ClaudeSubscription runs the Claude Code program signed in with the
+    // producer's own Claude plan: it needs the internet and uses their
+    // Claude usage; it sends the request and the notes/steps as text only.
+    enum class Engine { Ollama, ClaudeSubscription };
+
     struct Event {
         enum class Kind { None, Proposal, Error, NoChange } kind = Kind::None;
         std::string message;      // plain words for the status line
@@ -41,15 +48,29 @@ public:
     int                port() const noexcept { return port_; }
     void setTimeoutSeconds(int s) noexcept { timeoutSec_ = s; }
 
-    void setModel(std::string m) { model_ = std::move(m); }
-    const std::string& model() const noexcept { return model_; }
+    // Switching engine is refused while a request runs or waits for KEEP.
+    bool   setEngine(Engine e);
+    Engine engine() const noexcept { return engine_; }
 
-    // Look for Ollama and its models in the background.
+    // The model for the current engine.
+    void setModel(std::string m);
+    const std::string& model() const noexcept { return engine_ == Engine::Ollama ? model_ : claudeModel_; }
+
+    // Claude Code program to use ("" = find it). Tests use a stand-in.
+    void setClaudeExecutable(std::string path) { claudeExe_ = std::move(path); claudeFound_ = -1; }
+
+    // Look in the background: Ollama and its models, or whether Claude
+    // Code is installed (and its version).
     void refreshModels();
     bool refreshing() const noexcept { return modelJob_.valid(); }
-    // 1 = answering, 0 = not answering, -1 = not checked yet.
-    int  online() const noexcept { return online_; }
-    const std::vector<std::string>& models() const noexcept { return models_; }
+    // Current engine: 1 = ready (Ollama answering / Claude Code found),
+    // 0 = not, -1 = not checked yet.
+    int  online() const noexcept { return engine_ == Engine::Ollama ? online_ : claudeFound_; }
+    const std::vector<std::string>& models() const noexcept {
+        return engine_ == Engine::Ollama ? models_ : claudeModels_;
+    }
+    // "claude --version" text once found, e.g. "2.1.300 (Claude Code)".
+    const std::string& claudeVersion() const noexcept { return claudeVersion_; }
 
     // ---- Asking -------------------------------------------------------------
     // Start a request. `current` is what the project holds now. False (with
@@ -90,6 +111,10 @@ public:
     // tests and so the format lives in one place).
     static std::string systemPrompt();
     static std::string replySchemaJson();
+    // The single text message sent to Claude Code (it takes one message,
+    // so earlier turns are written out in front of the new request).
+    static std::string claudeTranscript(const std::vector<std::pair<std::string, std::string>>& turns,
+                                        const std::string& current);
 
 private:
     struct Answer {
@@ -107,7 +132,19 @@ private:
     int         online_ = -1;
     std::vector<std::string> models_;
 
-    struct ModelScan { bool up = false; std::vector<std::string> models; };
+    Engine      engine_ = Engine::Ollama;
+    std::string claudeExe_;
+    std::string claudeModel_ = "default";
+    std::vector<std::string> claudeModels_ = ClaudeCodeClient::modelChoices();
+    int         claudeFound_ = -1;
+    std::string claudeVersion_;
+
+    struct ModelScan {
+        Engine engine = Engine::Ollama;
+        bool up = false;
+        std::vector<std::string> models;
+        std::string version;
+    };
     std::future<ModelScan> modelJob_;
     std::future<Answer>    job_;
     std::chrono::steady_clock::time_point askedAt_{};

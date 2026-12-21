@@ -335,16 +335,47 @@ void App::drawArranger() {
     }
     const ImVec4 cyan(0.0f, 0.94f, 1.0f, 1.0f), amber(1.0f, 0.55f, 0.0f, 1.0f), grey(0.62f, 0.66f, 0.72f, 1.0f);
 
-    // Server line.
+    // Which AI answers.
+    using Engine = hem::ai::ArrangerSession::Engine;
+    const bool canSwitch = ar.phase() == Phase::Idle && !ar.refreshing();
+    ImGui::BeginDisabled(!canSwitch);
+    if (ImGui::RadioButton("Local (Ollama)", ar.engine() == Engine::Ollama) && ar.engine() != Engine::Ollama) {
+        ar.setEngine(Engine::Ollama);
+        if (ar.online() != 1) ar.refreshModels();
+    }
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Claude (my subscription)", ar.engine() == Engine::ClaudeSubscription) &&
+        ar.engine() != Engine::ClaudeSubscription) {
+        ar.setEngine(Engine::ClaudeSubscription);
+        if (ar.online() != 1) ar.refreshModels();
+    }
+    ImGui::EndDisabled();
+
     const int on = ar.online();
-    ImGui::TextColored(grey, "Ollama on this computer (%s:%d):", ar.host().c_str(), ar.port());
-    ImGui::SameLine();
-    if (ar.refreshing())      ImGui::TextColored(grey, "checking...");
-    else if (on == 1)         ImGui::TextColored(cyan, "RUNNING");
-    else if (on == 0)         ImGui::TextColored(amber, "NOT RUNNING");
-    else                      ImGui::TextColored(grey, "not checked");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Check again")) ar.refreshModels();
+    if (ar.engine() == Engine::Ollama) {
+        // Server line.
+        ImGui::TextColored(grey, "Ollama on this computer (%s:%d):", ar.host().c_str(), ar.port());
+        ImGui::SameLine();
+        if (ar.refreshing())      ImGui::TextColored(grey, "checking...");
+        else if (on == 1)         ImGui::TextColored(cyan, "RUNNING");
+        else if (on == 0)         ImGui::TextColored(amber, "NOT RUNNING");
+        else                      ImGui::TextColored(grey, "not checked");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Check again")) ar.refreshModels();
+    } else {
+        ImGui::TextColored(grey, "Claude Code on this PC:");
+        ImGui::SameLine();
+        if (ar.refreshing())      ImGui::TextColored(grey, "checking...");
+        else if (on == 1)         ImGui::TextColored(cyan, "FOUND %s", ar.claudeVersion().c_str());
+        else if (on == 0)         ImGui::TextColored(amber, "NOT FOUND");
+        else                      ImGui::TextColored(grey, "not checked");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Check again")) ar.refreshModels();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(amber, "Uses the internet and your Claude usage. Sends your request and the notes/beat "
+                                  "as text (no audio). Claude Code must be signed in to your Claude account.");
+        ImGui::PopTextWrapPos();
+    }
 
     // Model picker.
     const auto& models = ar.models();
@@ -352,11 +383,13 @@ void App::drawArranger() {
         ImGui::TextColored(amber, on == 1 ? "Ollama has no models installed." : "Start Ollama, then press Check again.");
     } else {
         ImGui::SetNextItemWidth(-1.0f);
+        ImGui::BeginDisabled(ar.phase() != Phase::Idle);
         if (ImGui::BeginCombo("##model", ar.model().empty() ? "pick a model" : ar.model().c_str())) {
             for (const auto& m : models)
                 if (ImGui::Selectable(m.c_str(), m == ar.model())) ar.setModel(m);
             ImGui::EndCombo();
         }
+        ImGui::EndDisabled();
     }
     ImGui::Separator();
 
@@ -366,7 +399,8 @@ void App::drawArranger() {
     ImGui::BeginDisabled(!idle);
     ImGui::InputTextMultiline("##arrprompt", impl_->arrPrompt.data(), impl_->arrPrompt.size(),
                               ImVec2(-1.0f, ImGui::GetTextLineHeight() * 5.0f));
-    const bool canSend = idle && !ar.model().empty() && impl_->arrPrompt[0] != '\0';
+    const bool canSend = idle && !ar.model().empty() && impl_->arrPrompt[0] != '\0' &&
+                         !(ar.engine() == Engine::ClaudeSubscription && on == 0);
     ImGui::BeginDisabled(!canSend);
     if (ImGui::Button("SEND", ImVec2(120.0f, 0.0f))) {
         std::string st;
@@ -418,7 +452,9 @@ void App::drawArranger() {
     }
     ImGui::Separator();
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextColored(grey, "Changes the piano roll notes and the Beat Forge pads only. Nothing leaves this computer.");
+    ImGui::TextColored(grey, "%s", ar.engine() == Engine::Ollama
+        ? "Changes the piano roll notes and the Beat Forge pads only. Nothing leaves this computer."
+        : "Changes the piano roll notes and the Beat Forge pads only.");
     ImGui::PopTextWrapPos();
     ImGui::End();
 }

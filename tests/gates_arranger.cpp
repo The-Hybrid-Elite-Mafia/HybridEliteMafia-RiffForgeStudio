@@ -6,6 +6,8 @@
 #include "TestKit.hpp"
 #include "ai/ArrangerEdit.hpp"
 #include "ai/ArrangerSession.hpp"
+#include "ai/ClaudeCodeClient.hpp"
+#include "ai/ProcessRunner.hpp"
 #include "ai/MiniJson.hpp"
 #include "ai/OllamaClient.hpp"
 #include "audio/AudioIo.hpp"
@@ -18,7 +20,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <random>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -573,6 +578,179 @@ void gate_Ollama_RealSocket() {
           "Arranger.Ollama: real 127.0.0.1 socket, plain + chunked answers", r.error);
 }
 
+
+// ---------------------------------------------------------------------------
+// Claude (my subscription): the Claude Code program, via a stand-in
+// ---------------------------------------------------------------------------
+
+void setEnv(const char* k, const std::string& v) {
+#if defined(_WIN32)
+    ::_putenv_s(k, v.c_str());
+#else
+    ::setenv(k, v.c_str(), 1);
+#endif
+}
+
+std::string readFile(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void gate_Claude_ProcessRunner() {
+    // Windows argument quoting (the rules the C runtime splits by).
+    const bool q = quoteWindowsArg("plain") == "plain" && quoteWindowsArg("") == "\"\"" &&
+                   quoteWindowsArg("a b") == "\"a b\"" && quoteWindowsArg("say \"hi\"") == "\"say \\\"hi\\\"\"" &&
+                   quoteWindowsArg("C:\\dir with space\\") == "\"C:\\dir with space\\\\\"";
+    check(q, "Arranger.Claude: Windows argument quoting");
+
+    const std::string exe = HEM_FAKE_CLAUDE_EXE;
+    const auto v = runProcess(exe, {"--version"}, {}, {}, 20);
+    check(v.started && v.exitCode == 0 && v.out.rfind("9.9.9", 0) == 0,
+          "Arranger.Claude: runs a program and reads its output", v.out + v.launchError);
+
+    const auto missing = runProcess(exe + "-not-there", {}, {}, {}, 5);
+    check(!missing.started && !missing.launchError.empty(),
+          "Arranger.Claude: a missing program is reported, not a crash", missing.launchError);
+
+    setEnv("FAKE_CLAUDE_MODE", "hang");
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto h = runProcess(exe, {"-p"}, "x", {}, 2);
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    setEnv("FAKE_CLAUDE_MODE", "good");
+    check(h.started && h.timedOut && secs < 10.0,
+          "Arranger.Claude: a program that hangs is stopped at the time limit",
+          std::to_string(secs) + " s for a 2 s limit");
+}
+
+void gate_Claude_Client() {
+    const std::string exe = HEM_FAKE_CLAUDE_EXE;
+    const auto logPath = std::filesystem::temp_directory_path() / "hem_fake_claude_log.txt";
+    setEnv("FAKE_CLAUDE_LOG", logPath.string());
+    setEnv("FAKE_CLAUDE_MODE", "good");
+
+    ClaudeCodeClient c;
+    c.setExecutable(exe);
+    check(c.locate() == exe && c.version() == "9.9.9 (Claude Code)",
+          "Arranger.Claude: finds Claude Code and reads its version", c.version());
+
+    const auto r = c.ask(ArrangerSession::systemPrompt(), "Producer's request: banjo roll\nwith \"quotes\"", "sonnet");
+    const std::string log = readFile(logPath);
+    const bool argsRight = log.find("ARG [-p]") != std::string::npos &&
+                           log.find("ARG [--output-format]\nARG [json]") != std::string::npos &&
+                           log.find("ARG [--tools]\nARG []") != std::string::npos &&
+                           log.find("ARG [--no-session-persistence]") != std::string::npos &&
+                           log.find("ARG [--model]\nARG [sonnet]") != std::string::npos &&
+                           log.find("ARG [--bare]") == std::string::npos &&
+                           log.find("SYS ok") != std::string::npos &&
+                           log.find("banjo roll\nwith \"quotes\"") != std::string::npos;
+    check(r.ok && argsRight, "Arranger.Claude: print mode, JSON out, tools off, no --bare (keeps the subscription login), "
+                             "instructions in a file, request on stdin", r.error);
+    const auto parsed = parseArrangeEdit(r.content);
+    check(parsed.ok && parsed.edit.notes.size() == 3 && parsed.edit.lanes[0].present,
+          "Arranger.Claude: Claude's answer goes through the same firewall", parsed.error);
+
+    // "default" sends no --model.
+    (void)c.ask("x", "y", "default");
+    check(readFile(logPath).find("--model") == std::string::npos, "Arranger.Claude: 'default' lets Claude Code choose the model");
+
+    setEnv("FAKE_CLAUDE_MODE", "error");
+    const auto e = c.ask("x", "y", "default");
+    check(!e.ok && e.error.find("Not logged in") != std::string::npos && e.error.find("signed in") != std::string::npos,
+          "Arranger.Claude: signed-out / limit errors are shown in plain words", e.error);
+
+    setEnv("FAKE_CLAUDE_MODE", "garbage");
+    const auto g = c.ask("x", "y", "default");
+    check(!g.ok && g.error.find("did not answer") != std::string::npos,
+          "Arranger.Claude: a non-JSON answer is refused", g.error);
+
+    setEnv("FAKE_CLAUDE_MODE", "oldflags");
+    const auto o = c.ask(ArrangerSession::systemPrompt(), "Producer's request: hats", "default");
+    const std::string olog = readFile(logPath);
+    check(o.ok && olog.find("ARGC 3") != std::string::npos && olog.find("INSTRUCTIONS:") != std::string::npos &&
+          olog.find("Producer's request: hats") != std::string::npos,
+          "Arranger.Claude: older Claude Code -> retried with the minimum flags", o.error);
+
+    ClaudeCodeClient none;
+    none.setExecutable("/definitely/not/here/claude");
+    const auto n = none.ask("x", "y", "default");
+    check(none.locate().empty() && !n.ok && n.error.find("not installed") != std::string::npos,
+          "Arranger.Claude: Claude Code not installed -> plain message", n.error);
+
+#if defined(_WIN32)
+    // npm installs claude as a .cmd file: it must work through cmd.exe too,
+    // empty argument included.
+    setEnv("FAKE_CLAUDE_MODE", "good");
+    const auto cmdPath = std::filesystem::temp_directory_path() / "hem fake claude.cmd";
+    {
+        std::ofstream f(cmdPath, std::ios::binary);
+        std::string w = exe;
+        for (auto& ch : w) if (ch == '/') ch = '\\';
+        f << "@\"" << w << "\" %*\r\n";
+    }
+    ClaudeCodeClient viaCmd;
+    viaCmd.setExecutable(cmdPath.string());
+    const auto rc = viaCmd.ask(ArrangerSession::systemPrompt(), "Producer's request: via cmd", "default");
+    const std::string clog = readFile(logPath);
+    check(rc.ok && clog.find("ARG [--tools]\nARG []") != std::string::npos && clog.find("SYS ok") != std::string::npos,
+          "Arranger.Claude: a .cmd install (npm) runs through cmd.exe with the same arguments", rc.error);
+    std::error_code ec;
+    std::filesystem::remove(cmdPath, ec);
+#endif
+    setEnv("FAKE_CLAUDE_MODE", "good");
+    std::error_code ec2;
+    std::filesystem::remove(logPath, ec2);
+}
+
+void gate_Claude_Session() {
+    const std::string exe = HEM_FAKE_CLAUDE_EXE;
+    const auto logPath = std::filesystem::temp_directory_path() / "hem_fake_claude_log2.txt";
+    setEnv("FAKE_CLAUDE_LOG", logPath.string());
+    setEnv("FAKE_CLAUDE_MODE", "good");
+    OllamaClient::setGlobalTestResponder(&fakeOllama);
+
+    ArrangerSession s;
+    s.setClaudeExecutable(exe);
+    const bool defaultLocal = s.engine() == ArrangerSession::Engine::Ollama;
+    s.setEngine(ArrangerSession::Engine::ClaudeSubscription);
+    s.refreshModels();
+    waitFor(s);
+    s.poll();
+    check(defaultLocal && s.online() == 1 && s.claudeVersion() == "9.9.9 (Claude Code)" && s.model() == "default" &&
+          s.models().size() == 4,
+          "Arranger.Claude: Local is the default; Claude switch finds Claude Code, models default/sonnet/opus/haiku");
+
+    ArrangeState start;
+    start.roll = hem::midi::defaultHemRiff();
+    start.beat = hem::midi::generateCountryTrapPattern();
+    std::string status;
+    const int ollamaCalls = g_chatCalls.load();
+    s.ask("banjo roll", start, 150.0, status);
+    const auto ev = waitFor(s);
+    check(ev.kind == ArrangerSession::Event::Kind::Proposal && s.proposal().roll.size() == 3 &&
+          g_chatCalls.load() == ollamaCalls && s.lastReply().rfind("Claude:", 0) == 0,
+          "Arranger.Claude: request goes to Claude (not Ollama) and becomes a KEEP/DISCARD proposal", ev.message);
+    const bool locked = !s.setEngine(ArrangerSession::Engine::Ollama);
+    s.discard(s.proposal());
+    check(locked && sameState(s.before(), start), "Arranger.Claude: engine can't switch mid-change; DISCARD restores");
+
+    s.ask("again with hats", start, 150.0, status);
+    waitFor(s);
+    const std::string log = readFile(logPath);
+    check(log.find("EARLIER IN THIS SESSION") != std::string::npos && log.find("DISCARDED") != std::string::npos &&
+          log.find("150.0 BPM") != std::string::npos && log.find("again with hats") != std::string::npos,
+          "Arranger.Claude: follow-ups carry the earlier turns and the discard");
+    s.keep();
+    const bool back = s.setEngine(ArrangerSession::Engine::Ollama) && s.engine() == ArrangerSession::Engine::Ollama;
+    check(back, "Arranger.Claude: switch back to Local after KEEP");
+
+    setEnv("FAKE_CLAUDE_MODE", "good");
+    OllamaClient::setGlobalTestResponder(nullptr);
+    std::error_code ec;
+    std::filesystem::remove(logPath, ec);
+}
+
 // ---------------------------------------------------------------------------
 // Engine: AI changes go in and out while audio plays
 // ---------------------------------------------------------------------------
@@ -694,6 +872,9 @@ void runArrangerGates() {
     gate_Ollama_LocalOnly();
     gate_Session_KeepDiscard();
     gate_Ollama_RealSocket();
+    gate_Claude_ProcessRunner();
+    gate_Claude_Client();
+    gate_Claude_Session();
     gate_Engine_ProposalAudibleAndDiscardExact();
     gate_Engine_AudioThreadNoAllocWhileAiEdits();
 }

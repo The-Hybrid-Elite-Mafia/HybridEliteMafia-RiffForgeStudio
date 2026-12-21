@@ -100,6 +100,8 @@ add_library(hem_core STATIC
     src/ai/ArrangerEdit.cpp
     src/ai/OllamaClient.cpp
     src/ai/ArrangerSession.cpp
+    src/ai/ProcessRunner.cpp
+    src/ai/ClaudeCodeClient.cpp
 
     src/project/WavIo.cpp
     src/project/AudioFileRead.cpp
@@ -253,6 +255,11 @@ if(HEM_BUILD_TESTS)
         tests/gates_asio.cpp tests/gates_vst3.cpp tests/gates_mixer.cpp tests/gates_riffrepair.cpp tests/gates_beat.cpp tests/gates_rifflab.cpp tests/gates_forge.cpp tests/gates_pianoroll.cpp tests/gates_session.cpp tests/gates_arranger.cpp
         tests/AllocProbe.cpp)
     target_link_libraries(forge_verification PRIVATE hem_core)
+    # Stand-in for the Claude Code program (AI Arranger tests only).
+    add_executable(fake_claude tests/fake_claude.cpp)
+    add_dependencies(forge_verification fake_claude)
+    set_property(SOURCE tests/gates_arranger.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        "HEM_FAKE_CLAUDE_EXE=\"$<TARGET_FILE:fake_claude>\"")
     target_include_directories(forge_verification PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}
         ${CMAKE_CURRENT_SOURCE_DIR}/tests)

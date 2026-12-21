@@ -18,8 +18,47 @@ bool ArrangerSession::setServer(const std::string& host, int port) {
     return true;
 }
 
+bool ArrangerSession::setEngine(Engine e) {
+    if (e == engine_) return true;
+    if (phase_ != Phase::Idle || modelJob_.valid()) return false;
+    engine_ = e;
+    return true;
+}
+
+void ArrangerSession::setModel(std::string m) {
+    if (engine_ == Engine::Ollama) model_ = std::move(m);
+    else                           claudeModel_ = std::move(m);
+}
+
+std::string ArrangerSession::claudeTranscript(const std::vector<std::pair<std::string, std::string>>& turns,
+                                              const std::string& current) {
+    std::string t;
+    if (!turns.empty()) {
+        t += "EARLIER IN THIS SESSION (oldest first):\n";
+        for (const auto& [user, assistant] : turns)
+            t += "Producer: " + user + "\nYou answered: " + assistant + "\n\n";
+        t += "NOW:\n";
+    }
+    t += current;
+    t += "\n\nAnswer with the JSON object only.";
+    return t;
+}
+
 void ArrangerSession::refreshModels() {
     if (modelJob_.valid()) return;
+    if (engine_ == Engine::ClaudeSubscription) {
+        const std::string exe = claudeExe_;
+        modelJob_ = std::async(std::launch::async, [exe] {
+            ModelScan s;
+            s.engine = Engine::ClaudeSubscription;
+            ClaudeCodeClient c;
+            c.setExecutable(exe);
+            s.up = !c.locate().empty();
+            if (s.up) s.version = c.version();
+            return s;
+        });
+        return;
+    }
     const std::string host = host_;
     const int port = port_;
     modelJob_ = std::async(std::launch::async, [host, port] {
@@ -96,7 +135,10 @@ bool ArrangerSession::ask(const std::string& prompt, const ArrangeState& current
     std::string p = prompt;
     while (!p.empty() && (p.back() == ' ' || p.back() == '\n' || p.back() == '\r' || p.back() == '\t')) p.pop_back();
     if (p.empty()) { status = "[AI] Type what you want changed first."; return false; }
-    if (model_.empty()) { status = "[AI] Pick an AI model first (none found yet: is Ollama running?)."; return false; }
+    if (engine_ == Engine::Ollama && model_.empty()) {
+        status = "[AI] Pick an AI model first (none found yet: is Ollama running?).";
+        return false;
+    }
     if (p.size() > 4000) p.resize(4000);
 
     before_ = current;
@@ -114,9 +156,32 @@ bool ArrangerSession::ask(const std::string& prompt, const ArrangeState& current
         "Tempo: " + std::string(tempo) + " BPM.\nWhat is in the project now:\n" + stateToJson(current) +
         "\n\nProducer's request: " + p});
 
+    askedAt_ = std::chrono::steady_clock::now();
+    if (engine_ == Engine::ClaudeSubscription) {
+        std::vector<std::pair<std::string, std::string>> turns;
+        for (const auto& t : history_) turns.emplace_back(t.user, t.assistant);
+        const std::string text = claudeTranscript(turns, msgs.back().content);
+        const std::string exe = claudeExe_, model = claudeModel_, sys = systemPrompt();
+        const int timeout = timeoutSec_;
+        job_ = std::async(std::launch::async, [exe, model, sys, text, timeout] {
+            Answer a;
+            ClaudeCodeClient c;
+            c.setExecutable(exe);
+            c.setTimeoutSeconds(timeout);
+            const auto r = c.ask(sys, text, model);
+            if (!r.ok) { a.error = r.error; return a; }
+            a.raw = r.content;
+            a.parsed = parseArrangeEdit(r.content);
+            if (!a.parsed.ok) { a.error = a.parsed.error; return a; }
+            a.ok = true;
+            return a;
+        });
+        phase_ = Phase::Thinking;
+        status = "[AI] Asking Claude (your subscription)...";
+        return true;
+    }
     const std::string host = host_, model = model_, schema = replySchemaJson();
     const int port = port_, timeout = timeoutSec_;
-    askedAt_ = std::chrono::steady_clock::now();
     job_ = std::async(std::launch::async, [host, port, timeout, model, schema, msgs = std::move(msgs)] {
         Answer a;
         OllamaClient c;
@@ -140,11 +205,16 @@ ArrangerSession::Event ArrangerSession::poll() {
     if (modelJob_.valid() &&
         modelJob_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         ModelScan s = modelJob_.get();
-        online_ = s.up ? 1 : 0;
-        models_ = std::move(s.models);
-        if (model_.empty() || std::find(models_.begin(), models_.end(), model_) == models_.end()) {
-            model_.clear();
-            if (!models_.empty()) model_ = models_.front();
+        if (s.engine == Engine::ClaudeSubscription) {
+            claudeFound_ = s.up ? 1 : 0;
+            claudeVersion_ = s.version;
+        } else {
+            online_ = s.up ? 1 : 0;
+            models_ = std::move(s.models);
+            if (model_.empty() || std::find(models_.begin(), models_.end(), model_) == models_.end()) {
+                model_.clear();
+                if (!models_.empty()) model_ = models_.front();
+            }
         }
     }
     if (phase_ != Phase::Thinking || !job_.valid()) return ev;
