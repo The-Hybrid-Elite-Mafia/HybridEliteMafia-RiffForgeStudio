@@ -155,14 +155,15 @@ ParamSpec paramSpec(ParamId p) noexcept {
         case ParamId::OneNote_Layer2:
         case ParamId::OneNote_Layer3:
         case ParamId::OneNote_Layer4:         return trigger();
-        // Every dial of the panel starts at 0, except where 0 would break the
-        // sound: out of tune, silent, a tick, picked right at the bridge, no body.
+        // A dial of this panel starts at 0, except where 0 would break the sound:
+        // out of tune, silent, a tick, picked right at the bridge, no body, or an
+        // 808 without its punch.
         case ParamId::Phys_StringTension:     return continuous(0.0f, 1.0f, 0.5f);    // in tune
         case ParamId::Phys_PickPosition:      return continuous(0.0f, 1.0f, 0.25f);   // a place on the string
         case ParamId::Phys_BodyResonance:     return continuous(0.0f, 1.0f, 0.5f);    // the wood WOOD DAMPING works on
         case ParamId::Phys_SubWeight:         return continuous(0.0f, 1.0f, 0.7f);    // the 808's level
-        case ParamId::Phys_HarmonicDrive:     return continuous(0.0f, 1.0f, 0.0f);
-        case ParamId::Phys_PitchEnvelope:     return continuous(0.0f, 1.0f, 0.0f);
+        case ParamId::Phys_HarmonicDrive:     return continuous(0.0f, 1.0f, 0.3f);    // the 808's level and edge
+        case ParamId::Phys_PitchEnvelope:     return continuous(0.0f, 1.0f, 0.5f);    // the drop at the start of an 808
         case ParamId::Phys_ExciterType:       return toggle(false);
         case ParamId::Phys_FretBuzz:          return continuous(0.0f, 1.0f, 0.0f);
         case ParamId::Phys_SubSaturation:     return continuous(0.0f, 1.0f, 0.0f);

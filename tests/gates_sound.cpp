@@ -109,6 +109,38 @@ void gate_808_HeldNoteRings() {
           ", level at 1 s " + db(e.dbAt(1.0)));
 }
 
+// Hz of the first whole wave after `from` seconds, by its rising zero crossings.
+double pitchAt(const std::vector<float>& x, double from) {
+    double first = -1.0;
+    for (auto i = static_cast<std::size_t>(from * kSr) + 1; i < x.size(); ++i) {
+        if (x[i - 1] > 0.0f || x[i] <= 0.0f) continue;
+        const double at = static_cast<double>(i) - static_cast<double>(x[i]) / static_cast<double>(x[i] - x[i - 1]);
+        if (first >= 0.0) return kSr / (at - first);
+        first = at;
+    }
+    return 0.0;
+}
+
+void gate_808_FactoryPunch() {
+    const auto peak = [](const std::vector<float>& x) {
+        float p = 0.0f;
+        for (float v : x) p = std::max(p, std::fabs(v));
+        return static_cast<double>(p);
+    };
+    Keys now(k808), then(k808);
+    // The 808 of 0.1.3 as a new song had it.
+    then.bus.set(ParamId::Song_Old808, 1.0f);
+    then.bus.set(ParamId::Song_OldPanLaw, 1.0f);
+    then.bus.set(ParamId::Phys_HarmonicDrive, 0.3f);
+    then.bus.set(ParamId::Phys_PitchEnvelope, 0.5f);
+    const auto a = now.play(36, 1.0, 1.0), b = then.play(36, 1.0, 1.0);
+    const double start = pitchAt(a, 0.0), end = pitchAt(a, 0.5), louder = 20.0 * std::log10(peak(a) / peak(b));
+    check(start > 1.25 * end && std::fabs(end - 65.41) < 0.7 && std::fabs(louder) < 1.0,
+          "808 at factory settings: a hit has its punch, as loud as in 0.1.3",
+          "starts at " + std::to_string(start) + " Hz, settles at " + std::to_string(end) + " Hz; peak " +
+          db(louder) + " against 0.1.3");
+}
+
 void gate_808_LengthKnob() {
     const ControlDecl* c = control("Phys.SubLength");
     if (!c) {
@@ -490,6 +522,7 @@ void gate_OldSongs_LengthAndNew() {
 
 void runSoundGates() {
     gate_808_HeldNoteRings();
+    gate_808_FactoryPunch();
     gate_808_LengthKnob();
     gate_808_RollAndPadsRing();
     gate_String_RingsAtFactory();

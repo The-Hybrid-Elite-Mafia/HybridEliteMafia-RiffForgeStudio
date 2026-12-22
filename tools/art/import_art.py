@@ -235,6 +235,54 @@ STRING_RING = ((0, 2260, 2368, 10), (0, 2298, 2368, 0))
 SUB_LENGTH  = ((1, 2261, 2315, 9), (1, 3274, 3290, 2), (1, 3257, 3272, 2), (1, 3214, 3234, 2),
                (1, 2447, 2466, 2), (1, 2490, 2509, 1), (1, 2469, 2489, 0))
 
+# The switches beside them. GLIDE TIME gets its own slot, cut from FRET BUZZ's.
+SLOT_AT  = (3513, 1031)                    # FRET BUZZ
+SLOT_NEW = (3513, 1132)                    # GLIDE TIME, src/ui/ControlManifest.cpp
+SLOT_W, SLOT_H, SLOT_FADE = 68, 25, 11     # half its size with the rim, and its shadow
+# EXCITER TYPE's two positions ran together as LOOPPLUCK. FRET-BUZZ stood under
+# WOOD DAMPING, which has nothing to do with it: FRET BUZZ is on the other side.
+LOOP, PLUCK, CAPTION_X, CAPTION_Y = (2018, 2090), (2091, 2180), 2099, (1064, 1100)
+STROKE   = (3470, 3476)                    # the I of GLIDE, leaned over for the slash
+WRONG    = (2020, 2179, 1338, 1376)        # FRET-BUZZ
+
+def forge_switches(full):
+    # Bare metal where the two captions were.
+    x0, x1, y0, y1 = 1965, 2250, 1060, 1380
+    img  = full[y0:y1, x0:x1].copy()
+    hole = np.zeros(img.shape[:2], bool)
+    hole[CAPTION_Y[0] - y0:CAPTION_Y[1] - y0, LOOP[0] - 6 - x0:PLUCK[1] + 7 - x0] = True
+    hole[WRONG[2] - y0:WRONG[3] - y0, WRONG[0] - x0:WRONG[1] - x0] = True
+    metal = bare_metal(img, hole)
+    ink   = (img - metal)[CAPTION_Y[0] - y0:CAPTION_Y[1] - y0]
+    part  = lambda ab: ink[:, ab[0] - x0:ab[1] + 1 - x0]
+
+    # LOOP / PLUCK. The slash is a letter I leaned over.
+    a, b = STROKE
+    band = full[CAPTION_Y[0]:CAPTION_Y[1], a - 1:b + 2]
+    base = 0.5 * (band[:, :1] + band[:, -1:])
+    bar  = np.pad(np.maximum(band - base, 0.0), ((0, 0), (6, 6), (0, 0)))
+    h, w = bar.shape[:2]
+    slash = np.zeros_like(bar)
+    for y in range(h):
+        lean = ((h - 1) / 2 - y) * 0.42
+        for c in range(3):
+            slash[y, :, c] = np.interp(np.arange(w) - lean, np.arange(w), bar[y, :, c], 0.0, 0.0)
+    gap  = np.zeros((h, 2, 3))
+    word = np.concatenate([part(LOOP), gap, slash, gap, part(PLUCK)], axis=1)
+    at   = CAPTION_X - x0 - word.shape[1] // 2
+    metal[CAPTION_Y[0] - y0:CAPTION_Y[1] - y0, at:at + word.shape[1]] += word
+    full[y0:y1, x0:x1] = metal
+
+    # GLIDE TIME's slot.
+    m = SLOT_W + SLOT_FADE + 2, SLOT_H + SLOT_FADE + 2
+    (ox, oy), (nx, ny) = SLOT_AT, SLOT_NEW
+    yy, xx = np.mgrid[-m[1]:m[1] + 1, -m[0]:m[0] + 1]
+    d = np.hypot(np.maximum(np.abs(xx) - (SLOT_W - SLOT_H), 0), yy) - SLOT_H
+    k = np.clip(1 - d / SLOT_FADE, 0, 1)[..., None]
+    old = full[oy - m[1]:oy + m[1] + 1, ox - m[0]:ox + m[0] + 1]
+    new = full[ny - m[1]:ny + m[1] + 1, nx - m[0]:nx + m[0] + 1]
+    new[:] = new * (1 - k) + old * k
+
 def bare_metal(img, hole):
     """Fill `hole` with the brushed metal beside it, mirrored in along each
     row and blended in the middle, so the grain runs on without a seam."""
@@ -312,6 +360,7 @@ def forge_plate(im):
             tx = cx - x0 - nw // 2
             out[ty:ty + nh, tx:tx + nw] += small
     full[y0:y1, x0:x1] = out
+    forge_switches(full)
     return Image.fromarray(np.clip(full + 0.5, 0, 255).astype(np.uint8), "RGB")
 
 def plates():

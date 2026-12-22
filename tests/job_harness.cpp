@@ -1808,7 +1808,7 @@ Family famPhys(const Ctl& c) {
     } else if (n == "Phys.StringRing" || n == "Phys.SubLength") {
         const bool str = n == "Phys.StringRing";
         f.probe.fixture = str ? "plucked string; key A2 (110 Hz) held from 0.05 s" : "808 mode; key A2 (110 Hz) held from 0.05 s";
-        f.probe.setup = [str](Rig& r) { physSetup(r, str ? 0 : 2); };
+        f.probe.setup = [str](Rig& r) { physSetup(r, str ? 0 : 2); setp(r, ParamId::Phys_PitchEnvelope, 0.0f); r.sync(); };   // steady pitch, so the 110 Hz can be followed
         f.probe.seconds = 1.6; f.probe.events = keyEvents({{45, kOn, 1.55}});
         f.verify = [str](Sweep& s) {
             Req q;
@@ -2388,11 +2388,11 @@ Family famBeat(const Ctl& c) {
             // the very pattern checked above.
             for (int l = 0; l < hem::ui::kBeatLanes; ++l) {
                 Probe solo = s.pr;
-                solo.setup = [l](Rig& r) { r.bus.fire(ParamId::Beat_GenerateCountryTrap); r.sync(); setp(r, hem::ui::beatRowParam(l, hem::ui::BeatRowField::Solo), 1.0f); r.sync(); };
+                solo.setup = [l](Rig& r) { setp(r, ParamId::Phys_SubLength, 0.0f); r.bus.fire(ParamId::Beat_GenerateCountryTrap); r.sync(); setp(r, hem::ui::beatRowParam(l, hem::ui::BeatRowField::Solo), 1.0f); r.sync(); };
                 const Obs o = s.custom(solo, 0.0f);
                 const double pads = p.num[std::string("lane") + std::to_string(l)], runs = p.num[std::string("runs") + std::to_string(l)];
                 const double hits = double(beatHits(o.a.mono(), 0.06).size());
-                // A note held into the next step (808 ring, bowed fiddle) can merge with it.
+                // A note held into the next step (bowed fiddle) can merge with it; the 808 is short here.
                 const bool ok = l == 1 ? hits == pads : (hits >= runs && hits <= pads);
                 q(ok, std::string(kLaneName[l]) + ": " + f1(hits) + " hits for " + f1(pads) + " pads");
             }
@@ -2593,7 +2593,8 @@ Family famPiano(const Ctl& c) {
         };
     } else if (n == "Piano.Velocity") {
         f.probe.fixture = "A3 at velocity 40 (beat 1) and A3 at velocity 120 (beat 3)";
-        f.probe.setup = [](Rig& r) { rollSetup(r, notesAt({{57, 0, 200, 40}, {57, 960, 200, 120}})); };
+        // No drive: it presses the hard note down.
+        f.probe.setup = [](Rig& r) { setp(r, ParamId::Phys_HarmonicDrive, 0.0f); rollSetup(r, notesAt({{57, 0, 200, 40}, {57, 960, 200, 120}})); };
         f.probe.seconds = 1.4;
         f.verify = [](Sweep& s) {
             Req q;
