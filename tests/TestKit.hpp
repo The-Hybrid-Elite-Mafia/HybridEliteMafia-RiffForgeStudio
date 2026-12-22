@@ -33,5 +33,6 @@ void runExportGates();
 void runLatencyGates();
 void runWindowGates();
 void runEditGates();
+void runSoundGates();
 
 } // namespace hem::test

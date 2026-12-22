@@ -1500,6 +1500,7 @@ int main() {
     hem::test::runLatencyGates();
     hem::test::runWindowGates();
     hem::test::runEditGates();
+    hem::test::runSoundGates();
 
     std::printf("---------------------------------------------------------------\n");
     std::printf("Results: %d passed, %d failed\n", g_passes, g_fails);
