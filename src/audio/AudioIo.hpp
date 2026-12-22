@@ -11,6 +11,7 @@
 #include "dsp/Reverb.hpp"
 #include "vst/InsertChain.hpp"
 
+#include <algorithm>
 #include <array>
 #include <climits>
 #include <cstddef>
@@ -58,10 +59,11 @@ public:
     // natural ending; default: never.
     void setTriggerEnd(std::int64_t songPos) noexcept { triggerEnd_ = songPos; }
 
-    // Frames the output trails the song position by: the master
-    // limiter's look-ahead. Sound for song sample p leaves process() at
-    // device frame p + latencyFrames() (from a start at the top).
-    int latencyFrames() const noexcept { return limiter_.latency(); }
+    // Frames the output trails the song position by: the slowest track's
+    // plugins, the master plugins and the master limiter's look-ahead.
+    // Sound for song sample p leaves process() at device frame
+    // p + latencyFrames() (from a start at the top). Any thread.
+    int latencyFrames() const noexcept;
     // Master limiter, for gain-reduction metering and tests.
     hem::dsp::TruePeakLimiter&       limiter()       noexcept { return limiter_; }
     const hem::dsp::TruePeakLimiter& limiter() const noexcept { return limiter_; }
@@ -87,6 +89,63 @@ public:
     int  inputChannels() const      noexcept { return inputChannels_; }
 
 private:
+    // ---- plugin delay compensation -----------------------------------------
+    //
+    // A plugin that looks ahead hands its sound back late. The mix is held
+    // back by the slowest track's plugins (`longest`), and everything meets
+    // there on time:
+    //   * a track whose own plugins add d frames gets its clips
+    //     longest - d frames late;
+    //   * beat and piano roll wait in monoRing_ for `longest` frames, the
+    //     metronome in clickRing_ for longest + master (it does not pass
+    //     through the master plugins);
+    //   * sends and returns need nothing: they are fed from the mix.
+    // The keyboard is live and is not held back.
+    //
+    // Time is counted in device frames (written_). The song position fed to
+    // a track lies in the past, so the last starts, locates and loop wraps
+    // are remembered in segs_.
+    struct PluginDelays {
+        std::array<int, hem::ui::kMixerChannels> track{};
+        int longest = 0;
+        int master  = 0;
+    };
+    static constexpr int          kMaxPluginDelay = 1 << 17;   // 2.7 s at 48 kHz; a longer one is not made up for
+    static constexpr std::size_t  kDelayRing      = std::size_t{1} << 18;  // track + master delay
+    static constexpr std::int64_t kNoRun          = INT64_MAX / 2;
+    static constexpr std::int64_t kLongAgo        = INT64_MIN / 4;
+    static constexpr std::size_t  kMaxSegments    = 256;
+
+    // From device frame `at` the song runs on from `songPos`; the mix comes
+    // in at `startGain` and ramps up from there.
+    struct Segment {
+        std::int64_t at = 0, songPos = 0;
+        float        startGain = 0.0f;
+    };
+    // An unbroken stretch of song (or, when not `playing`, of nothing).
+    struct Piece {
+        std::size_t  frames  = 0;
+        std::int64_t songPos = 0;
+        bool         playing = false;
+    };
+
+    PluginDelays readPluginDelays() const noexcept;
+    void         updatePluginDelays() noexcept;
+    void         beginSegment(std::int64_t songPos) noexcept;   // at written_
+    void         endRun() noexcept;
+    Piece        pieceAt(std::int64_t frame, std::size_t maxFrames) const noexcept;
+    const Segment& segment(std::size_t i) const noexcept { return segs_[i % kMaxSegments]; }
+    std::size_t    oldestSegment() const noexcept { return segCount_ - std::min(segCount_, kMaxSegments); }
+
+    PluginDelays                      delays_{};
+    std::array<Segment, kMaxSegments> segs_{};
+    std::size_t                       segCount_ = 0;        // since the last start
+    std::size_t                       segMixed_ = 0;        // how many have reached the mix
+    std::int64_t                      runStart_ = kNoRun;   // device frame of the last start
+    std::int64_t                      runPos_   = 0;        // song position it started from
+    std::int64_t                      mixFrom_  = 0;        // the mix is silent before this frame
+    std::vector<float>                monoRing_, clickRing_;
+
     void renderChunk(const float* inInterleaved, float* outInterleaved,
                      std::size_t n) noexcept;   // n <= block_
     void resyncBeatClock(double stepSamples) noexcept;
@@ -96,7 +155,8 @@ private:
     // Per-channel mixer render: for each track, dry clips -> 4-band EQ ->
     // per-channel VST3 inserts -> fader/pan -> Sends A/B, summed into
     // tlScratch_ (interleaved), then the reverb and delay return buses
-    // mixed back in. Fills `n` frames starting at renderPos_.
+    // mixed back in. Fills `n` frames, each track as far behind the song
+    // position as its plugins need.
     void renderTracks(const hem::TimelineSnapshot& snap, int mixed,
                       std::size_t n, const hem::vst::TransportInfo& tinfo) noexcept;
     void stopVoices() noexcept;
@@ -138,6 +198,11 @@ private:
     std::array<float, kMixTracks>         auxB_{};
     std::array<float, kMixTracks>         prevAuxA_{};
     std::array<float, kMixTracks>         prevAuxB_{};
+    // A track's plugins hold old sound after a mute or a change of their
+    // delay: the track stays silent until trackFrom_ (device frame), then
+    // ramps in. trackFed_: the frame its plugins were last run up to.
+    std::array<std::int64_t, hem::ui::kMixerChannels> trackFrom_{};
+    std::array<std::int64_t, hem::ui::kMixerChannels> trackFed_{};
     // "Something is soloed" for this chunk (tracks, channel strips or the
     // beat bus): return buses are silenced when it holds and they are not
     // themselves soloed.
@@ -174,8 +239,8 @@ private:
     std::array<float, 5>        rollVel_{};
 
     // Master true-peak limiter (-1 dBTP) in place of a hard clip. After
-    // the music stops it keeps running on silence until its delay line
-    // has played out, then goes idle.
+    // the music stops it (and any delaying master plugin before it) keeps
+    // running on silence until the delay has played out, then goes idle.
     hem::dsp::TruePeakLimiter limiter_;
     int                    drainRemain_ = 0;
 

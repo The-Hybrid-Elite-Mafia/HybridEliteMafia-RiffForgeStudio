@@ -53,11 +53,17 @@ public:
     // after the device's input latency. A committed take is moved earlier
     // by this much; any part that would land before the song start is
     // trimmed off (slip), not lost from the source.
-    void setLatencyCompensation(std::int64_t frames) noexcept {
-        compensation_.store(std::max<std::int64_t>(frames, 0), std::memory_order_release);
+    // The two parts are set apart: the engine's by the audio thread (it
+    // changes with the plugins), the device's by the UI thread.
+    void setEngineLatency(std::int64_t frames) noexcept {
+        engineLatency_.store(std::max<std::int64_t>(frames, 0), std::memory_order_release);
+    }
+    void setDeviceLatency(std::int64_t frames) noexcept {
+        deviceLatency_.store(std::max<std::int64_t>(frames, 0), std::memory_order_release);
     }
     std::int64_t latencyCompensation() const noexcept {
-        return compensation_.load(std::memory_order_acquire);
+        return engineLatency_.load(std::memory_order_acquire) +
+               deviceLatency_.load(std::memory_order_acquire);
     }
 
     // Move everything the audio thread has delivered so far into the take.
@@ -110,7 +116,8 @@ private:
     std::atomic<bool>                 armed_{false};
     std::atomic<int>                  takeChannels_{0};   // 0 until the first push of a take
     std::atomic<std::int64_t>         takeStart_{0};
-    std::atomic<std::int64_t>         compensation_{0};
+    std::atomic<std::int64_t>         engineLatency_{0};
+    std::atomic<std::int64_t>         deviceLatency_{0};
     std::atomic<std::uint64_t>        dropped_{0};
     hem::FloatRingBuffer              ring_[kMaxChannels];
     std::vector<std::vector<float>>   take_;              // [ch][frame], UI thread only

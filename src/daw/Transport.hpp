@@ -75,6 +75,25 @@ public:
         return positionSamples_.load(std::memory_order_acquire);
     }
 
+    // The song position you hear, for the playhead on screen. It trails the
+    // playhead while plugins with a delay are playing.
+    std::int64_t heardSamples() const noexcept {
+        const std::int64_t heard = heardSamples_.load(std::memory_order_acquire);
+        const State        now   = state();
+        const bool         runs  = now == State::Playing || now == State::Recording;
+        return runs && heard != kNoLocate ? heard : positionSamples();
+    }
+    // Audio thread: set it while it differs from the playhead, clear it when
+    // it does not.
+    void setHeardSamples(std::int64_t s) noexcept { heardSamples_.store(s, std::memory_order_release); }
+    void clearHeardSamples() noexcept             { setHeardSamples(kNoLocate); }
+
+    // Audio thread, on PAUSE: hold the playhead at `s`. A locate that was
+    // asked for meanwhile still wins.
+    void holdPlayheadAt(std::int64_t s) noexcept {
+        positionSamples_.store(s < 0 ? 0 : s, std::memory_order_release);
+    }
+
     // Audio thread, end of each block it rendered while rolling.
     void advancePlayhead(std::int64_t frames) noexcept {
         positionSamples_.fetch_add(frames, std::memory_order_acq_rel);
@@ -100,6 +119,7 @@ private:
     static constexpr std::int64_t kNoLocate = INT64_MIN;
     std::atomic<std::int64_t> positionSamples_{0};
     std::atomic<std::int64_t> pendingLocate_{kNoLocate};
+    std::atomic<std::int64_t> heardSamples_{kNoLocate};
     std::atomic<bool>         loopEnabled_{false};
     std::atomic<std::int64_t> loopStart_{0};
     std::atomic<std::int64_t> loopEnd_{0};

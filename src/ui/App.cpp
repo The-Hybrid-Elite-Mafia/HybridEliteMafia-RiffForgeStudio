@@ -511,7 +511,7 @@ int App::run() {
             // The piano-roll grid, its notes and the playhead.
             const auto& tp = impl_->glue->transport();
             const double bpm = std::max(30.0, static_cast<double>(impl_->bus.get(hem::ui::ParamId::SessionBpm)));
-            const double tick = static_cast<double>(tp.positionSamples()) /
+            const double tick = static_cast<double>(tp.heardSamples()) /
                 (impl_->glue->sampleRate() * 60.0 / bpm / hem::midi::kTicksPerQuarter);
             impl_->roll.appendDrawOps(impl_->glue->pianoRoll(), impl_->glue->rollLoopTicks(),
                                       tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,

@@ -152,9 +152,10 @@ float InsertChain::wetMix(int slot) const noexcept {
 }
 
 int InsertChain::latencySamples() const noexcept {
+    const auto pinned = lineup_.pin();
     int total = 0;
-    for (const auto& p : slots_)
-        if (p) total += p->latencySamples();
+    for (int i = 0; i < pinned->count; ++i)
+        total += pinned->order[static_cast<std::size_t>(i)]->latencySamples();
     return total;
 }
 

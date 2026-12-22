@@ -7,7 +7,8 @@
 // bypassed, hands back exactly the samples it was given.
 //
 // Which thread may call what:
-//   * AUDIO thread: process() only. No memory allocation, no locks.
+//   * AUDIO thread: process() and latencySamples() only. No memory
+//     allocation, no locks.
 //   * UI thread: everything else. You may load, remove, reorder and bypass
 //     plugins while the audio thread is in the middle of process(); the
 //     audio thread keeps using the line-up it started the block with and
@@ -86,7 +87,8 @@ public:
     void  setWetMix(int slot, float mix01) noexcept;
     float wetMix(int slot) const noexcept;
 
-    // Total delay of the chain in samples, for delay compensation.
+    // Total delay of the chain in samples, for delay compensation. Safe from
+    // any thread; the audio thread reads the line-up it is about to play.
     int latencySamples() const noexcept;
 
     // Once per UI frame: runs each plugin's idle() and destroys removed

@@ -14,11 +14,16 @@
 #include "AllocProbe.hpp"
 #include "SessionKit.hpp"
 
+#include "ui/FaceFeed.hpp"
+
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace hem::test {
@@ -222,10 +227,13 @@ void gate_Delay_FullSongSoundsTheSame() {
     double off = stems.size() == stemsRef.size() && !stems.empty() ? 0.0 : 1.0e9;
     for (std::size_t i = 0; i < stems.size() && i < stemsRef.size(); ++i)
         off = std::max(off, worst(stems[i].audio, stemsRef[i].audio));
-    check(off < 1.0e-6 && worst(sumOf(stems), mix) < 1.0e-5,
+    // This song's stems miss its bounce by about -99 dB even without plugins;
+    // the plugins must not add to that.
+    const double sumRef = worst(sumOf(stemsRef), mixRef), sum = worst(sumOf(stems), mix);
+    check(off < 1.0e-6 && sumRef < 1.0e-4 && sum <= sumRef + 1.0e-7,
           "PLUGIN DELAY stems: every stem is on time and together they are the bounce",
           num(static_cast<double>(stems.size())) + " stems, largest difference " + num(off) +
-          ", sum off by " + num(worst(sumOf(stems), mix)));
+          ", sum off by " + num(sum) + " (without plugins " + num(sumRef) + ")");
 }
 
 void gate_Delay_MetronomeStaysOnTheBeat() {
@@ -464,6 +472,157 @@ void gate_Delay_PluginKnowsItsSongPosition() {
           ", track 2 " + num(static_cast<double>(t2)) + ", master " + num(static_cast<double>(tm)));
 }
 
+void gate_Delay_PauseAndPlayhead() {
+    Session ref, s;
+    for (Session* x : {&ref, &s}) {
+        addClip(*x, "Banjo", burstSource(4.0, 10));
+        addClip(*x, "Fiddle", burstSource(4.0, 11));
+        x->bus.set(ParamId::SessionBpm, 120.0f);
+        x->frame();
+    }
+    setDelay(s, s.glue.channelInserts(0), 0, kDeep);
+    setDelay(s, s.glue.masterInserts(), 0, 777);
+    Live live(s);
+    hem::ui::FaceFeed face;
+    live.press(ParamId::TransportPlay);
+    live.run(5);
+    face.update(s.glue, s.bus, hem::ui::Tab::ArrangeRiffLab, 0.016);
+    const bool waits = face.state().bar == 1 && face.state().beat == 1 && face.state().tick == 0;
+    live.run(55);
+    // Half a second is one beat: the readout must follow the sound.
+    face.update(s.glue, s.bus, hem::ui::Tab::ArrangeRiffLab, 0.016);
+    const std::int64_t heard = 60 * static_cast<std::int64_t>(kBlock) - kDeep - 777;
+    const double beats = static_cast<double>(heard) / 24000.0;
+    const int tick = static_cast<int>((beats - std::floor(beats)) * 960.0);
+    check(waits && face.state().bar == 1 && face.state().beat == static_cast<int>(beats) + 1 &&
+              face.state().tick == tick,
+          "PLUGIN DELAY: the bar / beat readout shows what you hear, not what the plugins are still working on",
+          "shows beat " + num(face.state().beat) + " tick " + num(face.state().tick) + ", heard beat " +
+          num(static_cast<int>(beats) + 1) + " tick " + num(tick));
+
+    live.press(ParamId::TransportPause);
+    live.run(40);
+    const std::int64_t stopped = 60 * static_cast<std::int64_t>(kBlock) - kDeep;   // what had reached the mix
+    const std::int64_t at = s.glue.transport().positionSamples();
+    Sound resumed;
+    const std::size_t from = live.l.size();
+    live.press(ParamId::TransportPlay);
+    live.run(80);
+    resumed.l.assign(live.l.begin() + static_cast<std::ptrdiff_t>(from), live.l.end());
+    resumed.r.assign(live.r.begin() + static_cast<std::ptrdiff_t>(from), live.r.end());
+
+    Live plain(ref);
+    ref.glue.transport().setPositionSamples(stopped);
+    plain.press(ParamId::TransportPlay);
+    plain.run(80);
+    const double off = worstShifted(resumed, plain, static_cast<std::size_t>(kDeep) + 777);
+    check(at == stopped && loudest(resumed.l, 0, resumed.l.size()) > 0.05f && off < 1.0e-6,
+          "PLUGIN DELAY: PAUSE then PLAY carries on where the sound stopped and skips nothing",
+          "paused at " + num(static_cast<double>(at)) + ", sound had reached " + num(static_cast<double>(stopped)) +
+          ", largest difference after PLAY " + num(off));
+}
+
+void gate_Delay_ChangeAfterManyLoops() {
+    // Practising over a short loop for hundreds of passes, then switching the
+    // plugin to a deeper mode: no stray dips once it has settled.
+    Session ref, s;
+    for (Session* x : {&ref, &s}) {
+        addClip(*x, "Banjo", burstSource(9.0, 14));
+        addClip(*x, "Fiddle", burstSource(9.0, 15));
+        x->frame();
+    }
+    setDelay(s, s.glue.channelInserts(0), 0, 64);
+    Live a(ref), b(s);
+    constexpr int kLoops = 700, kAfter = 700;   // audio blocks
+    for (Live* x : {&a, &b}) {
+        x->s.glue.transport().setLoopRegion(24000, 24600);
+        x->s.glue.transport().setLoopEnabled(true);
+        x->press(ParamId::TransportPlay);
+        x->run(kLoops);
+        if (x == &b) s.glue.channelInserts(0).plugin(0)->setParameter(fx::kDelayParam, static_cast<double>(kDeep) / fx::kMaxTestLatency);
+        x->run(4);
+        x->s.glue.transport().setLoopEnabled(false);
+        x->run(kAfter);
+    }
+    const auto settled = static_cast<std::ptrdiff_t>((kLoops + 4 + kDeep / static_cast<int>(kBlock) + 3) * static_cast<int>(kBlock));
+    const Sound late{{b.l.begin() + settled + kDeep, b.l.end()}, {b.r.begin() + settled + kDeep, b.r.end()}};
+    const Sound on{{a.l.begin() + settled, a.l.end()}, {a.r.begin() + settled, a.r.end()}};
+    const double off = worstShifted(late, on, 0);
+    check(b.io.latencyFrames() - a.io.latencyFrames() == kDeep && loudest(on.l, 0, on.l.size()) > 0.05f && off < 1.0e-6,
+          "PLUGIN DELAY: a delay change after hundreds of loop passes settles cleanly, with no dips later on",
+          "largest difference " + num(off));
+}
+
+void gate_Delay_EditsWhileTheSoundCardRuns() {
+    // The sound card's thread plays while the app's thread loads, removes,
+    // re-tunes and bypasses delaying plugins, plays, stops and jumps.
+    Session ref, s;
+    for (Session* x : {&ref, &s}) {
+        addClip(*x, "Banjo", burstSource(4.0, 12));
+        addClip(*x, "Fiddle", burstSource(4.0, 13));
+        x->frame();
+    }
+    hem::audio::AudioIo io(static_cast<double>(kSr), kBlock, s.glue, s.bus);
+    std::atomic<bool>   quit{false};
+    std::atomic<int>    blocks{0};
+    std::atomic<bool>   clean{true};
+    std::atomic<std::uint64_t> heapOps{0};
+    std::thread card([&] {
+        std::vector<float> out(kBlock * 2);
+        while (!quit.load(std::memory_order_relaxed)) {
+            const AllocCounts a = threadAllocCounts();
+            io.processBlock(nullptr, out.data());
+            const AllocCounts z = threadAllocCounts();
+            heapOps.fetch_add((z.allocs - a.allocs) + (z.frees - a.frees), std::memory_order_relaxed);
+            for (const float v : out)
+                if (!std::isfinite(v) || std::fabs(v) > 1.0f) clean.store(false, std::memory_order_relaxed);
+            blocks.fetch_add(1, std::memory_order_relaxed);
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    });
+    const auto waitBlocks = [&](int n) {
+        const int until = blocks.load(std::memory_order_relaxed) + n;
+        while (blocks.load(std::memory_order_relaxed) < until) std::this_thread::yield();
+    };
+    s.bus.fire(ParamId::TransportPlay);
+    s.frame();
+    for (int i = 0; i < 48; ++i) {
+        auto& chain = i % 5 == 4 ? s.glue.masterInserts() : s.glue.channelInserts(i % 3);
+        switch (i % 6) {
+            case 0: case 1: case 2: setDelay(s, chain, i % 4, (i * 977) % 9000); break;
+            case 3: chain.remove(i % 4); break;
+            case 4: chain.setBypassed(0, (i % 12) == 4); break;
+            default:
+                s.bus.fire(i % 12 == 5 ? ParamId::TransportStop : ParamId::TransportPlay);
+                s.frame();
+                if (i % 12 != 5) s.glue.transport().setPositionSamples(i * 1000);
+                break;
+        }
+        chain.idle();
+        s.frame();
+        waitBlocks(3);
+    }
+    s.bus.fire(ParamId::TransportStop);
+    s.frame();
+    waitBlocks(3);
+    quit.store(true, std::memory_order_relaxed);
+    card.join();
+    check(clean.load() && heapOps.load() == 0,
+          "PLUGIN DELAY: 48 plugin and transport changes while the sound card runs, no bad sound and no audio-thread memory use",
+          num(blocks.load()) + " blocks, " + num(static_cast<double>(heapOps.load())) + " heap calls");
+
+    // After all that the song still lines up.
+    Live a(ref), b(s);
+    for (Live* x : {&a, &b}) {
+        x->press(ParamId::TransportPlay);
+        x->run(150);
+    }
+    const auto extra = static_cast<std::size_t>(b.io.latencyFrames() - a.io.latencyFrames());
+    check(extra > 0 && worstShifted(b, a, extra) < 1.0e-6,
+          "PLUGIN DELAY: after those changes the song is still on time, sample for sample",
+          num(static_cast<double>(extra)) + " samples of plugin delay, largest difference " + num(worstShifted(b, a, extra)));
+}
+
 } // namespace
 
 void runLatencyGates() {
@@ -475,6 +634,9 @@ void runLatencyGates() {
     gate_Delay_ChangesWhilePlaying();
     gate_Delay_RecordedTakeLandsOnTheBeat();
     gate_Delay_PluginKnowsItsSongPosition();
+    gate_Delay_PauseAndPlayhead();
+    gate_Delay_ChangeAfterManyLoops();
+    gate_Delay_EditsWhileTheSoundCardRuns();
     std::error_code ec;
     fs::remove_all(kRoot, ec);
 }

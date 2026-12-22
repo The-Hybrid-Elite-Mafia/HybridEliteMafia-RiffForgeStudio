@@ -70,7 +70,7 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
     s.tsDen = tr.tsDenominator();
     const double sr = glue.sampleRate() > 0 ? glue.sampleRate() : 48000.0;
     const double beatSamples = sr * 60.0 / std::max(1.0, s.bpm) * 4.0 / std::max(1, s.tsDen);
-    const double pos = static_cast<double>(tr.positionSamples());
+    const double pos = static_cast<double>(tr.heardSamples());
     const double beats = pos / beatSamples;
     s.bar  = static_cast<int>(beats / std::max(1, s.tsNum)) + 1;
     s.beat = static_cast<int>(std::fmod(beats, std::max(1, s.tsNum))) + 1;

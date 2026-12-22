@@ -107,10 +107,10 @@ void renderToStereo(const hem::ui::EngineGlue& live,
     out.channels[1].reserve(maxFrames);
 
     std::vector<float> interleaved(block * 2, 0.0f);
-    // The master limiter delays the output by its look-ahead, and master
-    // plugins by their latency: drop that many leading frames so the file
-    // starts exactly at song sample 0.
-    auto skip = static_cast<std::size_t>(io.latencyFrames() + offline.masterInserts().latencySamples());
+    // The output trails the song by the plugins' delay and the master
+    // limiter's look-ahead: drop that many leading frames so the file starts
+    // exactly at song sample 0.
+    auto skip = static_cast<std::size_t>(io.latencyFrames());
     std::size_t lastLoud = 0;   // one past the last frame above kSilent
     std::size_t written  = 0;
     while (written < maxFrames) {

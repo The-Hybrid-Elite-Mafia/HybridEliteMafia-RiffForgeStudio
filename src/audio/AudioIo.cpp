@@ -12,7 +12,8 @@ namespace hem::audio {
 AudioIo::AudioIo(double sampleRate, std::size_t blockSize,
                  hem::ui::EngineGlue& glue, const hem::ui::ParamBus& bus,
                  Mode mode)
-    : sr_(sampleRate), block_(std::max<std::size_t>(blockSize, 1)),
+    : monoRing_(kDelayRing, 0.0f), clickRing_(kDelayRing, 0.0f),
+      sr_(sampleRate), block_(std::max<std::size_t>(blockSize, 1)),
       glue_(glue), bus_(bus), mode_(mode),
       tlScratch_(block_ * 2, 0.0f),
       chL_(block_, 0.0f), chR_(block_, 0.0f),
@@ -25,12 +26,93 @@ AudioIo::AudioIo(double sampleRate, std::size_t blockSize,
     for (auto& eq : chanEq_) eq.setSampleRate(sr_);
     reverb_.prepare(sr_);
     delay_.prepare(sr_);
-    setDeviceLatency(0, 0);
+    capture_.setEngineLatency(latencyFrames());
 }
 
 void AudioIo::setDeviceLatency(int inputFrames, int outputFrames) noexcept {
-    capture_.setLatencyCompensation(static_cast<std::int64_t>(limiter_.latency()) +
-                                    std::max(inputFrames, 0) + std::max(outputFrames, 0));
+    capture_.setDeviceLatency(static_cast<std::int64_t>(std::max(inputFrames, 0)) +
+                              std::max(outputFrames, 0));
+}
+
+// =============================================================================
+// Plugin delay compensation
+// =============================================================================
+
+AudioIo::PluginDelays AudioIo::readPluginDelays() const noexcept {
+    PluginDelays d;
+    for (int ch = 0; ch < hem::ui::kMixerChannels; ++ch) {
+        const int own = std::min(glue_.channelInserts(ch).latencySamples(), kMaxPluginDelay);
+        d.track[static_cast<std::size_t>(ch)] = own;
+        d.longest = std::max(d.longest, own);
+    }
+    d.master = std::min(glue_.masterInserts().latencySamples(), kMaxPluginDelay);
+    return d;
+}
+
+int AudioIo::latencyFrames() const noexcept {
+    const PluginDelays d = readPluginDelays();
+    return d.longest + d.master + limiter_.latency();
+}
+
+// Pick up the plugins' delays for this chunk. When one changes while the song
+// plays, sound that is already inside the plugins no longer lines up: keep
+// quiet until it has passed, then ramp back in.
+void AudioIo::updatePluginDelays() noexcept {
+    const PluginDelays now  = readPluginDelays();
+    const auto         here = static_cast<std::int64_t>(written_);
+    if (runStart_ != kNoRun) {
+        if (now.longest != delays_.longest || now.master != delays_.master) {
+            mixFrom_  = here + now.longest;
+            fadeGain_ = 0.0f;
+            segMixed_ = oldestSegment();
+            while (segMixed_ < segCount_ && segment(segMixed_).at + now.longest <= here) ++segMixed_;
+        } else {
+            for (std::size_t k = 0; k < now.track.size(); ++k)
+                if (now.track[k] != delays_.track[k]) trackFrom_[k] = here + now.track[k];
+        }
+    }
+    delays_ = now;
+    capture_.setEngineLatency(now.longest + now.master + limiter_.latency());
+}
+
+// The song runs on from `songPos`, starting with this chunk. From the very
+// top it comes in at full level (sample-exact); anywhere else it ramps in.
+void AudioIo::beginSegment(std::int64_t songPos) noexcept {
+    const auto here = static_cast<std::int64_t>(written_);
+    if (!wasRolling_) {
+        // Start from stop: whatever the plugins still hold is old sound. It
+        // has all come out by the time the song reaches the mix.
+        segCount_ = 0;
+        segMixed_ = 0;
+        runStart_ = here;
+        runPos_   = songPos;
+        mixFrom_  = here + delays_.longest;
+        fadeGain_ = 0.0f;
+        trackFrom_.fill(kLongAgo);
+    }
+    segs_[segCount_++ % kMaxSegments] = {here, songPos, songPos == 0 ? 1.0f : 0.0f};
+}
+
+void AudioIo::endRun() noexcept {
+    stopVoices();
+    runStart_ = kNoRun;
+    glue_.transport().clearHeardSamples();
+}
+
+// What the song was doing at device frame `frame`: at most `maxFrames` of it,
+// cut where a start, locate or loop wrap broke it.
+AudioIo::Piece AudioIo::pieceAt(std::int64_t frame, std::size_t maxFrames) const noexcept {
+    const auto upTo = [&](std::int64_t end) {
+        return static_cast<std::size_t>(std::min(static_cast<std::int64_t>(maxFrames), end - frame));
+    };
+    if (frame < runStart_) return {upTo(runStart_), runPos_, false};
+    std::int64_t      end    = kNoRun;
+    for (std::size_t i = segCount_; i-- > oldestSegment();) {
+        const Segment& s = segment(i);
+        if (s.at <= frame) return {upTo(end), s.songPos + (frame - s.at), true};
+        end = s.at;
+    }
+    return {upTo(end), runPos_, false};   // longer ago than remembered
 }
 
 void AudioIo::processBlock(const float* inInterleaved, float* outInterleaved) noexcept {
@@ -167,6 +249,11 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
     const float invN = 1.0f / static_cast<float>(n);
     bool anyRevSend = false, anyDlySend = false;
 
+    // The first `quiet` frames come before the song reaches the mix.
+    const auto here  = static_cast<std::int64_t>(written_);
+    const auto quiet = static_cast<std::size_t>(
+        std::clamp<std::int64_t>(mixFrom_ - here, 0, static_cast<std::int64_t>(n)));
+
     const int nt = std::min(mixed, static_cast<int>(snap.tracks.size()));
     for (int i = 0; i < nt; ++i) {
         const auto k = static_cast<std::size_t>(i);
@@ -179,21 +266,54 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
                                sb0 == 0.0f && sb1 == 0.0f);
         if (gainZero && sendZero) continue;
 
-        // 1. Dry clips of this track (clip gain only) into planar scratch.
-        hem::Timeline::renderTrackPlanar(snap.tracks[k], renderPos_,
-                                         static_cast<int>(n),
-                                         trkL_.data(), trkR_.data());
-
-        // 2. 4-band EQ and 3. per-channel VST3 inserts (channels only).
-        if (i < hem::ui::kMixerChannels) {
+        const bool channel = i < hem::ui::kMixerChannels;
+        const int  ownDelay = channel ? delays_.track[k] : 0;
+        if (channel) {
             const auto st = glue_.strip(i);
-            auto& eq = chanEq_[k];
-            eq.set(st.eqHf, st.eqHmf, st.eqLmf, st.eqLf);
-            if (eq.active())
-                for (std::size_t s = 0; s < n; ++s)
-                    eq.processStereo(trkL_[s], trkR_[s]);
-            glue_.channelInserts(i).process(trkL_.data(), trkR_.data(),
-                                            static_cast<int>(n), tinfo);
+            chanEq_[k].set(st.eqHf, st.eqHmf, st.eqLmf, st.eqLf);
+        }
+        const std::int64_t from = here - (delays_.longest - ownDelay);
+        for (std::size_t at = 0; at < n;) {
+            const Piece p = pieceAt(from + static_cast<std::int64_t>(at), n - at);
+            float* const pL = trkL_.data() + at;
+            float* const pR = trkR_.data() + at;
+            // 1. Dry clips of this track (clip gain only) into planar scratch.
+            if (p.playing) {
+                hem::Timeline::renderTrackPlanar(snap.tracks[k], p.songPos,
+                                                 static_cast<int>(p.frames), pL, pR);
+            } else {
+                std::fill(pL, pL + p.frames, 0.0f);
+                std::fill(pR, pR + p.frames, 0.0f);
+            }
+            // 2. 4-band EQ and 3. per-channel VST3 inserts (channels only).
+            if (channel) {
+                auto& eq = chanEq_[k];
+                if (eq.active())
+                    for (std::size_t s = 0; s < p.frames; ++s)
+                        eq.processStereo(pL[s], pR[s]);
+                hem::vst::TransportInfo ti = tinfo;
+                ti.samplePosition = p.songPos;
+                ti.playing        = tinfo.playing && p.playing;
+                glue_.channelInserts(i).process(pL, pR, static_cast<int>(p.frames), ti);
+            }
+            at += p.frames;
+        }
+        // Old sound still inside the plugins never reaches the mix or a send.
+        std::fill(trkL_.begin(), trkL_.begin() + static_cast<std::ptrdiff_t>(quiet), 0.0f);
+        std::fill(trkR_.begin(), trkR_.begin() + static_cast<std::ptrdiff_t>(quiet), 0.0f);
+        if (channel) {
+            if (ownDelay > 0 && trackFed_[k] != here && here != runStart_)
+                trackFrom_[k] = here + ownDelay;   // un-muted while playing
+            trackFed_[k] = here + static_cast<std::int64_t>(n);
+            const std::int64_t opens = trackFrom_[k] - here;   // may lie in the past
+            if (static_cast<double>(opens) + 1.0 / static_cast<double>(fadeStep_) > 0.0)
+                for (std::size_t s = 0; s < n; ++s) {
+                    const auto  open = static_cast<std::int64_t>(s) - opens;
+                    const float g = open < 0 ? 0.0f
+                                             : std::min(1.0f, static_cast<float>(open + 1) * fadeStep_);
+                    trkL_[s] *= g;
+                    trkR_[s] *= g;
+                }
         }
 
         // 4. Fader / pan ramp into the master sum; 5. post-fader Sends A/B.
@@ -236,7 +356,7 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
 
     // Reverb (Send A) return.
     if (anyRevSend || reverb_.active()) {
-        for (std::size_t s = 0; s < n; ++s) {
+        for (std::size_t s = quiet; s < n; ++s) {
             float wL = 0.0f, wR = 0.0f;
             reverb_.process(revSendL_[s], revSendR_[s], wL, wR);
             const float g = rampAt(prevReverbRet_, revRet, invN, static_cast<float>(s));
@@ -246,7 +366,7 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
     }
     // Delay (Send B) return.
     if (anyDlySend || delay_.active()) {
-        for (std::size_t s = 0; s < n; ++s) {
+        for (std::size_t s = quiet; s < n; ++s) {
             float wL = 0.0f, wR = 0.0f;
             delay_.process(dlySendL_[s], dlySendR_[s], wL, wR);
             const float g = rampAt(prevDelayRet_, dlyRet, invN, static_cast<float>(s));
@@ -307,18 +427,24 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     const float grooveHuman  = bus_.get(hem::ui::ParamId::Beat_Humanize);
     const float grooveProb   = bus_.get(hem::ui::ParamId::Beat_Probability);
 
+    if (rolling || fadeGain_ > 0.0f) updatePluginDelays();
     if (rolling) {
         if (!wasRolling_ || located || playhead != renderPos_) {
             // Start, resume or locate: everything restarts from the
-            // playhead. From the very top the audio starts at full level
-            // (sample-exact); anywhere else it ramps in over a few ms.
+            // playhead.
             stopVoices();
             renderPos_ = playhead;
-            fadeGain_  = (playhead == 0) ? 1.0f : 0.0f;
+            beginSegment(playhead);
             resyncBeatClock(stepSamples);
         } else if (stepSamples != stepSamples_) {
             resyncBeatClock(stepSamples);
         }
+    } else if (wasRolling_ && !located && state == hem::Transport::State::Paused &&
+               delays_.longest > 0) {
+        // PAUSE holds the playhead where the sound is, so that PLAY skips
+        // nothing that was still on its way through the plugins.
+        transport.holdPlayheadAt(
+            pieceAt(static_cast<std::int64_t>(written_) - delays_.longest, 1).songPos);
     }
     fadeStep_ = static_cast<float>(1.0 / std::max(1.0, sr_ * kFadeSeconds));
 
@@ -340,15 +466,25 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     // Stopped or paused and the fade-out has finished: silence, no DSP --
     // unless the keyboard is still ringing, which must keep sounding.
     if (!rolling && fadeGain_ <= 0.0f && !kbActive) {
-        if (wasRolling_) stopVoices();
+        if (runStart_ != kNoRun) endRun();
         wasRolling_ = false;
         std::fill(outInterleaved, outInterleaved + 2 * n, 0.0f);
-        // Let the limiter's delay line play out the end of the fade.
+        // Let the end of the fade play out of the master plugins' and the
+        // limiter's delay lines.
         if (drainRemain_ > 0) {
             const float mon = (mode_ == Mode::Live) ? prevMonitor_ : 1.0f;
             const std::size_t d = std::min(n, static_cast<std::size_t>(drainRemain_));
+            std::fill(chL_.begin(), chL_.begin() + static_cast<std::ptrdiff_t>(d), 0.0f);
+            std::fill(chR_.begin(), chR_.begin() + static_cast<std::ptrdiff_t>(d), 0.0f);
+            if (delays_.master > 0) {
+                hem::vst::TransportInfo ti;
+                ti.tempoBpm       = static_cast<double>(bpm);
+                ti.samplePosition = renderPos_;
+                glue_.masterInserts().process(chL_.data(), chR_.data(), static_cast<int>(d), ti);
+            }
             for (std::size_t i = 0; i < d; ++i) {
-                float l = 0.0f, r = 0.0f;
+                float l = std::isfinite(chL_[i]) ? chL_[i] : 0.0f;
+                float r = std::isfinite(chR_[i]) ? chR_[i] : 0.0f;
                 limiter_.processFrame(l, r);
                 outInterleaved[2 * i    ] = l * mon;
                 outInterleaved[2 * i + 1] = r * mon;
@@ -359,6 +495,8 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         written_ += n;
         return;
     }
+
+    if (!rolling && fadeGain_ <= 0.0f) updatePluginDelays();   // only the keyboard sounds
 
     const auto snap = glue_.audioSnapshot();
 
@@ -514,9 +652,22 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     const bool rollActive = rollEdgeCount_ > 0 || glue_.rollSynth().anyActive() || glue_.rollForged().anyActive();
     int rollNext = 0;
 
+    // Device frame of this chunk's first sample, and how far behind the song
+    // the mix and the metronome run (see "plugin delay compensation").
+    const auto here = static_cast<std::int64_t>(written_);
+    const std::int64_t mixLag   = delays_.longest;
+    const std::int64_t clickLag = mixLag + delays_.master;
+    const auto ringAt = [](std::int64_t frame) noexcept {
+        return static_cast<std::size_t>(frame) & (kDelayRing - 1);
+    };
+
     for (std::size_t i = 0; i < n; ++i) {
+        const std::int64_t frame = here + static_cast<std::int64_t>(i);
         if (rolling) {
-            fadeGain_ = std::min(1.0f, fadeGain_ + fadeStep_);
+            // A start, locate or loop wrap reaches the mix: ramp in from it.
+            while (segMixed_ < segCount_ && segment(segMixed_).at + mixLag <= frame)
+                fadeGain_ = segment(segMixed_++).startGain;
+            fadeGain_ = frame < mixFrom_ ? 0.0f : std::min(1.0f, fadeGain_ + fadeStep_);
 
             const std::int64_t now = renderPos_ + static_cast<std::int64_t>(i);
             if (fiddleOffAt_ >= 0 && now >= fiddleOffAt_) {
@@ -605,6 +756,13 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
             --clickRemain_;
         }
 
+        // Both wait for the slowest track; what was left waiting by the last
+        // STOP never sounds.
+        monoRing_[ringAt(frame)]  = mono;
+        clickRing_[ringAt(frame)] = click;
+        mono  = frame - mixLag   >= runStart_ ? monoRing_[ringAt(frame - mixLag)]    : 0.0f;
+        click = frame - clickLag >= runStart_ ? clickRing_[ringAt(frame - clickLag)] : 0.0f;
+
         const float fi = static_cast<float>(i);
         const float bL = (beatL  == prevBeatL_)  ? beatL  : prevBeatL_  + dBeatL  * fi;
         const float bR = (beatR  == prevBeatR_)  ? beatR  : prevBeatR_  + dBeatR  * fi;
@@ -633,8 +791,15 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     // Master VST3 insert rack (HEM Twin Bus, Step EQ, third-party effects)
     // over the whole block, in place. Empty / all-bypassed chains cost
     // nothing. Allocation-free and lock-free on the audio thread.
-    glue_.masterInserts().process(chL_.data(), chR_.data(),
-                                  static_cast<int>(n), tinfo);
+    for (std::size_t at = 0; at < n;) {
+        const Piece p = pieceAt(here - mixLag + static_cast<std::int64_t>(at), n - at);
+        hem::vst::TransportInfo ti = tinfo;
+        ti.samplePosition = p.songPos;
+        ti.playing        = rolling && p.playing;
+        glue_.masterInserts().process(chL_.data() + at, chR_.data() + at,
+                                      static_cast<int>(p.frames), ti);
+        at += p.frames;
+    }
 
     float mPeakL = 0.0f, mPeakR = 0.0f;
     for (std::size_t i = 0; i < n; ++i) {
@@ -658,10 +823,14 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     prevBeatR_  = beatR;
     prevMaster_ = master;
     prevMonitor_ = monitor;
-    drainRemain_ = limiter_.latency();
+    drainRemain_ = delays_.master + limiter_.latency();
 
     renderPos_ += static_cast<std::int64_t>(n);
     if (rolling) {
+        if (clickLag > 0)
+            transport.setHeardSamples(pieceAt(here + static_cast<std::int64_t>(n) - clickLag, 1).songPos);
+        else
+            transport.clearHeardSamples();
         transport.advancePlayhead(static_cast<std::int64_t>(n));
         // Loop: when the playhead passes the loop end, wrap it back into
         // the region. The wrap is a locate the next block picks up, so the
@@ -676,7 +845,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
             }
         }
     } else if (fadeGain_ <= 0.0f) {
-        stopVoices();
+        endRun();
     }
     wasRolling_ = rolling;
     written_ += n;
