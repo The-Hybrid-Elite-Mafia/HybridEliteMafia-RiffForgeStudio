@@ -573,11 +573,11 @@ void clickGates() {
         Playing p(s);
         p.run(kSr / 2);
         const auto before = static_cast<std::size_t>(p.frames.load());
-        calm = worstJump(p.left, 2400, before);
         s.glue.timeline().track(0).clips()[0].clip.placement().sourceOffsetSamples = 109;
         s.glue.timeline().rebuildSnapshot();
         p.run(kSr / 4);
         p.finish();
+        calm = worstJump(p.left, 2400, before);
         jump = worstJump(p.left, before > 512 ? before - 512 : 0, p.left.size());
     }
     check(jump < 20.0 * calm && calm > 0.0, "EDIT PLAYING: changing the clip under the playhead does not click",
