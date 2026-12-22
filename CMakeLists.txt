@@ -301,6 +301,14 @@ if(HEM_BUILD_TESTS)
         "HEM_VST3_FIXTURE_DIR=\"${HEM_VST3_FIXTURE_DIR}\"")
     add_dependencies(job_harness HemTestGain)
 
+    # Real plugin check: the plugins installed on this computer, HEM Elite
+    # Rack and HEM Dark Matter among them. The Windows workflow installs both
+    # and runs it; without them it fails and says what is missing.
+    add_executable(real_plugins tests/real_plugins.cpp)
+    target_link_libraries(real_plugins PRIVATE hem_core)
+    target_include_directories(real_plugins PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+
     # GPU compositor check (needs a display): draws every tab on the GPU and
     # on the CPU with the same controls and compares them pixel by pixel,
     # then times both paths. Exit 1 if the pictures disagree.

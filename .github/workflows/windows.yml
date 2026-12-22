@@ -99,3 +99,46 @@ jobs:
             job-out/
             job-out-faults/
           if-no-files-found: warn
+      # The owner's real plugins, from their public release pages. RiffForge's
+      # own scan must find them, and a track with any one of them must stay on
+      # time in playback and in the bounce. Last, so that the build above can
+      # be downloaded whatever happens here, and so that the other tests run
+      # on a machine without plugins.
+      - name: Install HEM Elite Rack and HEM Dark Matter
+        if: always()
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $setups = @(
+            @{ url = 'https://github.com/The-Hybrid-Elite-Mafia/HEM-Elite-Rack/releases/download/vst3-v0.56.3/HEM-Elite-Rack-VST3-Setup-0.56.3.exe'
+               sha = 'fa9379eaabfeb3a7a4fce6dc7affe43f5dfc6909952afbf1215de5587143bea9' },
+            @{ url = 'https://github.com/The-Hybrid-Elite-Mafia/HEM-Dark-Matter-Series/releases/download/v0.4.3-build.39/HEM-Dark-Matter-Setup-0.4.3.exe'
+               sha = '3ccf5b8f9bacd5f2b004c1e2e2aed4394d2d131aa97d3098e73f06e3cfe69140' }
+          )
+          $folder = New-Item -ItemType Directory -Force -Path plugin-setup
+          foreach ($s in $setups) {
+            $exe = Join-Path $folder.FullName (Split-Path $s.url -Leaf)
+            Invoke-WebRequest -Uri $s.url -OutFile $exe -MaximumRetryCount 4 -RetryIntervalSec 10
+            $sha = (Get-FileHash $exe -Algorithm SHA256).Hash
+            if ($sha -ne $s.sha) { throw "$exe is not the file that was checked: SHA256 $sha" }
+            $run = Start-Process -FilePath $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-' -PassThru
+            $null = $run.Handle
+            if (-not $run.WaitForExit(240000)) { $run.Kill(); throw "$exe did not finish in 4 minutes" }
+            if ($run.ExitCode -ne 0) { throw "$exe failed with code $($run.ExitCode)" }
+            "installed $(Split-Path $exe -Leaf)"
+          }
+          Get-ChildItem "$env:CommonProgramFiles\VST3" | ForEach-Object { "  $($_.Name)" }
+      - name: real_plugins
+        if: always()
+        timeout-minutes: 15
+        shell: pwsh
+        run: .\build\real_plugins.exe --out real-plugins-out --probe .\build\HybridEliteMafia_RiffForgeStudio.exe
+      - name: Upload real plugin report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-plugins-windows
+          path: real-plugins-out/
+          if-no-files-found: warn
