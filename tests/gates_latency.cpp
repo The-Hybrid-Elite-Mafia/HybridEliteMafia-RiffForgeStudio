@@ -154,10 +154,7 @@ void twoClicks(Session& s) {
 void gate_Delay_TwoTracksLineUp() {
     Session s;
     twoClicks(s);
-    if (!setDelay(s, s.glue.channelInserts(0), 0, kDeep)) {
-        check(false, "PLUGIN DELAY: the delaying test plugin loads");
-        return;
-    }
+    setDelay(s, s.glue.channelInserts(0), 0, kDeep);
     const auto report = [](const WavBuffer& w) {
         return "track 1 (plugin) at " + num(loudestAt(w.channels[0])) + ", track 2 (no plugin) at " +
                num(loudestAt(w.channels[1]));
@@ -626,6 +623,10 @@ void gate_Delay_EditsWhileTheSoundCardRuns() {
 } // namespace
 
 void runLatencyGates() {
+    if (Session probe; !setDelay(probe, probe.glue.channelInserts(0), 0, 64)) {
+        check(false, "PLUGIN DELAY: the delaying test plugin loads");
+        return;
+    }
     gate_Delay_TwoTracksLineUp();
     gate_Delay_FullSongSoundsTheSame();
     gate_Delay_MetronomeStaysOnTheBeat();
