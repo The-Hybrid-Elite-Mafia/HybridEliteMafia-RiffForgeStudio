@@ -9,6 +9,8 @@
 //   S                    split the clip under the mouse; with the mouse
 //                        elsewhere, the selected clip at the playhead
 //   Delete               the selected clip, or the track whose name was clicked
+//   UNDO REDO SPLIT DELETE on the bottom rail do what the keys do; SPLIT cuts
+//                        the selected clip at the playhead
 //
 // With SNAP on, moves, trims and splits land on the grid. UI thread only.
 
@@ -40,6 +42,10 @@ public:
     // Keys. Each returns a status line.
     std::string split(EngineGlue& glue, ParamBus& bus, const FaceState& view, double x, double y);
     std::string remove(EngineGlue& glue, ParamBus& bus);
+
+    // The bottom rail's four buttons: does what was pressed and returns a
+    // status line, empty when none was.
+    std::string buttons(EngineGlue& glue, ParamBus& bus);
 
     // A track name was clicked: Delete now means that track.
     void pickTrack() noexcept { clip_ = 0; trackPicked_ = true; }

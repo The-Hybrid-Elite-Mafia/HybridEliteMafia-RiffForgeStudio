@@ -86,11 +86,22 @@ void addTopStrip(Builder& b, bool fileButtonsInBox) {
     }
 }
 
+// The bottom rail, centred on y: UNDO and REDO on every page, SPLIT and
+// DELETE where the clips are.
+void addEditButtons(Builder& b, int y) {
+    const char*   names[4]  = {"Edit.Undo", "Edit.Redo", "Edit.Split", "Edit.Delete"};
+    const char*   labels[4] = {"UNDO", "REDO", "SPLIT", "DELETE"};
+    const ParamId ps[4]     = {ParamId::Edit_Undo, ParamId::Edit_Redo, ParamId::Edit_Split, ParamId::Edit_Delete};
+    for (int i = 0; i < (b.t == Tab::ArrangeRiffLab ? 4 : 2); ++i)
+        b.add(names[i], {1207 + i * 92, y - 20, 86, 40}, SpriteKind::ButtonStop, Accent::White, ps[i], "mix/btn", labels[i]);
+}
+
 // ---- Tab 1 ARRANGE / RIFF LAB ---------------------------------------------
 
 void buildArrangeTab(std::vector<ControlDecl>& out) {
     Builder b{out, Tab::ArrangeRiffLab};
     addTopStrip(b, true);
+    addEditButtons(b, 974);
 
     // Surgical Riff Repair Lab: the four knob holes along the bottom, the
     // EXTRACT AUDIO TO MIDI square, and five fine-tuning knobs tucked into
@@ -133,6 +144,7 @@ void buildArrangeTab(std::vector<ControlDecl>& out) {
 void buildMixerTab(std::vector<ControlDecl>& out) {
     Builder b{out, Tab::ConsoleMixer};
     addTopStrip(b, true);
+    addEditButtons(b, 967);
 
     const Rect banks[5] = {{284, 270, 154, 37}, {465, 270, 145, 37}, {634, 270, 149, 37}, {807, 270, 149, 37}, {980, 270, 150, 37}};
     const char* bankNames[5] = {"CH1-8", "CH9-16", "CH17-24", "CH25-32", "BUS-RET"};
@@ -191,6 +203,7 @@ void buildMixerTab(std::vector<ControlDecl>& out) {
 void buildInstrumentTab(std::vector<ControlDecl>& out) {
     Builder b{out, Tab::InstrumentForge};
     addTopStrip(b, true);
+    addEditButtons(b, 975);
 
     // 1-Note Forger
     b.add("OneNote.RecordInput",    {650, 460, 118, 30}, SpriteKind::ButtonRec,    Accent::Amber, ParamId::OneNote_RecordInput,    "forge/btn", "\xE2\x80\xA2 RECORD INPUT");
@@ -220,17 +233,20 @@ void buildInstrumentTab(std::vector<ControlDecl>& out) {
     b.add("Phys.ModePlucked", {1012, 373, 231, 54}, SpriteKind::ButtonStop, Accent::Cyan,  ParamId::Phys_Mode, "forge/btn", "PLUCKED STRING / BANJO", kSlotNone, 0.0f);
     b.add("Phys.ModeBowed",   {1288, 373, 229, 54}, SpriteKind::ButtonStop, Accent::Amber, ParamId::Phys_Mode, "forge/btn", "BOWED FIDDLE",           kSlotNone, 1.0f);
     b.add("Phys.Mode808",     {1563, 373, 231, 54}, SpriteKind::ButtonStop, Accent::Green, ParamId::Phys_Mode, "forge/btn", "DEEP 808 SUB",           kSlotNone, 2.0f);
-    const K phys[6] = {
+    const K phys[8] = {
         {ParamId::Phys_StringTension, "StringTension", "", Accent::Cyan},
+        {ParamId::Phys_StringRing,    "StringRing",    "", Accent::Cyan},
         {ParamId::Phys_PickPosition,  "PickPosition",  "", Accent::Amber},
         {ParamId::Phys_BodyResonance, "BodyResonance", "", Accent::Green},
         {ParamId::Phys_SubWeight,     "SubWeight",     "", Accent::Cyan},
+        {ParamId::Phys_SubLength,     "SubLength",     "", Accent::Cyan},
         {ParamId::Phys_HarmonicDrive, "HarmonicDrive", "", Accent::Amber},
         {ParamId::Phys_PitchEnvelope, "PitchEnvelope", "", Accent::Green},
     };
-    const int pcx[3] = {1194, 1400, 1611}, pcy[2] = {509, 641};
-    for (int i = 0; i < 6; ++i)
-        b.add(std::string("Phys.") + phys[i].n, {pcx[i % 3] - 35, pcy[i / 3] - 35, 70, 70},
+    // Four in a row, evenly spaced between the switches at x 1049 and 1757.
+    const int pcx[4] = {1191, 1332, 1474, 1615}, pcy[2] = {509, 641};
+    for (int i = 0; i < 8; ++i)
+        b.add(std::string("Phys.") + phys[i].n, {pcx[i % 4] - 35, pcy[i / 4] - 35, 70, 70},
               SpriteKind::KnobRingCyan, phys[i].a, phys[i].p, "forge/knob");
     b.add("Phys.ExciterType",   {1020, 506, 59, 19}, SpriteKind::ToggleUp,     Accent::Amber, ParamId::Phys_ExciterType, "forge/mini");   // two-position switch: LOOP / PLUCK
     b.add("Phys.FretBuzz",      {1727, 505, 59, 20}, SpriteKind::SliderTrackH, Accent::Amber, ParamId::Phys_FretBuzz,      "forge/mini");
@@ -267,6 +283,7 @@ void buildInstrumentTab(std::vector<ControlDecl>& out) {
 void buildBeatTab(std::vector<ControlDecl>& out) {
     Builder b{out, Tab::BeatPianoRoll};
     addTopStrip(b, true);
+    addEditButtons(b, 993);
 
     // 32-step grid: 5 lanes x 32 steps, grouped in fours.
     const Accent laneAccent[5] = {Accent::Green, Accent::Cyan, Accent::Amber, Accent::Amber, Accent::Cyan};
@@ -315,6 +332,7 @@ void buildBeatTab(std::vector<ControlDecl>& out) {
 void buildAceTab(std::vector<ControlDecl>& out) {
     Builder b{out, Tab::AceStepStudio};
     addTopStrip(b, false);   // NEW / OPEN / SAVE up top; the rest sit in the bottom bar
+    addEditButtons(b, 976);
 
     struct K { ParamId p; const char* n; Accent a; int cx; };
     const K knobs[4] = {

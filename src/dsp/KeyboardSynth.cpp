@@ -17,6 +17,7 @@ void KeyboardSynth::setSampleRate(double sr) {
         v.sub.setSampleRate(sr_);
     }
     body_.setSampleRate(sr_);
+    tail_.setSampleRate(sr_);
     bodyDirty_ = true;
     recomputeBody();
 }
@@ -51,24 +52,30 @@ void KeyboardSynth::setParams(const ForgeParams& p) noexcept {
     if (sat != lastSat_) {
         lastSat_  = sat;
         satDrive_ = 1.0f + 29.0f * sat;
-        constexpr int kSteps = 64;
-        constexpr double kRef = 0.1;
-        double eIn = 0.0, eOut = 0.0;
-        for (int i = 0; i < kSteps; ++i) {
-            const double x = kRef * std::sin(2.0 * 3.14159265358979 * (i + 0.5) / kSteps);
-            const double y = std::tanh(x * static_cast<double>(satDrive_)) / static_cast<double>(satDrive_);
-            eIn += x * x; eOut += y * y;
-        }
-        satMakeup_ = static_cast<float>(std::sqrt(eIn / std::max(eOut, 1e-30)));
+        satMakeup_ = driveMakeup(static_cast<double>(satDrive_), 0.1);
     }
 }
 
-int KeyboardSynth::pickVoice() noexcept {
-    for (int i = 0; i < kMaxVoices; ++i)
+int KeyboardSynth::pickOldVoice() const noexcept {
+    for (int i = 0; i < kOldVoices; ++i)
         if (!voices_[static_cast<std::size_t>(i)].active()) return i;
-    for (int i = 0; i < kMaxVoices; ++i)
+    for (int i = 0; i < kOldVoices; ++i)
         if (!voices_[static_cast<std::size_t>(i)].held) return i;
     return 0;
+}
+
+// The same note again is the same string (or 808) struck again. Otherwise a
+// free voice; with none free, the one let go of longest ago.
+int KeyboardSynth::pickVoice(int midiNote) const noexcept {
+    int  best = 0;
+    auto rank = [](const Voice& v) { return !v.active() ? 0 : (v.held ? 2 : 1); };
+    for (int i = 0; i < kMaxVoices; ++i) {
+        const Voice& v = voices_[static_cast<std::size_t>(i)];
+        if (p_.mode != 1 && v.active() && v.note == midiNote && v.mode == p_.mode) return i;
+        const Voice& b = voices_[static_cast<std::size_t>(best)];
+        if (rank(v) < rank(b) || (rank(v) == rank(b) && rank(v) > 0 && v.startedAt < b.startedAt)) best = i;
+    }
+    return best;
 }
 
 void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
@@ -82,8 +89,12 @@ void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
     const bool chordNote = havePrev_ && (now_ - lastOnAt_) < static_cast<std::uint64_t>(0.06 * sr_);
     const bool legato = held == 1 && !chordNote;
     lastOnAt_ = now_;
-    const int idx = pickVoice();
+    const float ring = std::max(0.0f, p_.mode == 2 ? p_.subRing : p_.stringRing);
+    const int idx = ring > 0.0f ? pickVoice(midiNote) : pickOldVoice();
     Voice& v = voices_[static_cast<std::size_t>(idx)];
+    if (ring > 0.0f && v.active()) tail_.start(v.last + (tail_.active() ? tail_.next() : 0.0f));
+    v.startedAt = now_;
+    v.last      = 0.0f;
     v.ks.stop(); v.bow.stop(); v.sub.stop();
     v.note     = midiNote;
     v.mode     = p_.mode;
@@ -108,12 +119,12 @@ void KeyboardSynth::noteOn(int midiNote, float velocity) noexcept {
             v.bow.bow(v.targetHz, std::clamp(p_.stringTension, 0.0f, 1.0f), 0.5f, velocity);
             break;
         case 2:
-            v.sub.trigger(v.targetHz, p_.subWeight, p_.harmonicDrive, p_.pitchEnvelope, velocity);
+            v.sub.trigger(v.targetHz, p_.subWeight, p_.harmonicDrive, p_.pitchEnvelope, velocity, ring);
             v.sub.setPitch(v.curHz);
             break;
         default:
             v.ks.pluck(v.targetHz, p_.harmonicDrive, p_.pickPosition, tension,
-                       velocity, p_.exciterType, p_.fretBuzz);
+                       velocity, p_.exciterType, p_.fretBuzz, ring, p_.harmonicDrive);
             break;
     }
 }
@@ -122,7 +133,8 @@ void KeyboardSynth::noteOff(int midiNote) noexcept {
     for (auto& v : voices_) {
         if (v.held && v.note == midiNote) {
             v.held = false;
-            if (v.mode == 1) v.bow.release();  // plucks and 808s ring out
+            if (v.mode == 1) v.bow.release();  // a pluck rings out
+            if (v.mode == 2) v.sub.release();
         }
     }
 }
@@ -132,7 +144,9 @@ void KeyboardSynth::allNotesOff() noexcept {
         v.ks.stop(); v.bow.stop(); v.sub.stop();
         v.held = false;
         v.note = -1;
+        v.last = 0.0f;
     }
+    tail_.start(0.0f);
 }
 
 float KeyboardSynth::process() noexcept {
@@ -161,11 +175,11 @@ float KeyboardSynth::process() noexcept {
         switch (v.mode) {
             case 1:
                 if (hz != v.lastSetHz) { v.bow.setPitch(hz); v.lastSetHz = hz; }
-                sum += v.bow.process();
+                v.last = v.bow.process();
                 break;
             case 2:
                 if (hz != v.lastSetHz) { v.sub.setPitch(hz); v.lastSetHz = hz; }
-                sum += v.sub.process();
+                v.last = v.sub.process();
                 break;
             default:
                 if (hz != v.lastSetHz) {
@@ -174,10 +188,12 @@ float KeyboardSynth::process() noexcept {
                     v.ks.setPitchRatio(hz == v.startHz ? 1.0f : hz / v.startHz);
                     v.lastSetHz = hz;
                 }
-                sum += v.ks.process();
+                v.last = v.ks.process();
                 break;
         }
+        sum += v.last;
     }
+    if (tail_.active()) sum += tail_.next();
     sum *= 0.5f;   // polyphony headroom
 
     // Output saturation (the 808 "sub saturation" drive): a soft blend so

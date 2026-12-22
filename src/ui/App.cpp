@@ -88,7 +88,6 @@ struct App::Impl {
     hem::ui::PianoRollEditor    roll;           // Tab 4 note grid
     hem::ui::FaceFeed           face;           // readouts, meters, names on the plates
     bool                        rollDrag = false;
-    hem::ui::ArrangeEditor      arrange;        // Tab 1 clip editing
     bool                        clipDrag = false;
     int                         shownRow = 0;   // the selected track the lanes last scrolled to
     // Files let go over the window, and where (window coordinates).
@@ -639,7 +638,7 @@ void App::frame(bool pictureOnly) {
                        impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
     impl_->face.state().aceOnline  = impl_->aceOnline;
     impl_->face.state().lyricsLive = true;
-    impl_->face.state().selectedClip = impl_->arrange.selectedClip();
+    impl_->face.state().selectedClip = impl_->glue->arrange().selectedClip();
     hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
     if (impl_->useGpu) {
         // GPU: the graphics card assembles the picture from art it
@@ -698,8 +697,8 @@ void App::frame(bool pictureOnly) {
             if (keys.undo)  st = glue.history().undo(glue, impl_->bus);
             if (keys.redo)  st = glue.history().redo(glue, impl_->bus);
             if (keys.split && onArrange)
-                st = impl_->arrange.split(glue, impl_->bus, impl_->face.state(), cx, cy);
-            if (keys.remove && onArrange) st = impl_->arrange.remove(glue, impl_->bus);
+                st = impl_->glue->arrange().split(glue, impl_->bus, impl_->face.state(), cx, cy);
+            if (keys.remove && onArrange) st = impl_->glue->arrange().remove(glue, impl_->bus);
             if (!st.empty()) impl_->statusLine = std::move(st);
         }
         hem::ui::PointerMods mods;
@@ -769,7 +768,7 @@ void App::frame(bool pictureOnly) {
                 if (row < impl_->glue->timeline().numTracks()) {
                     impl_->bus.set(hem::ui::ParamId::Session_SelectedTrack,
                                    static_cast<float>(std::min(row, hem::ui::kMixerChannels - 1)));
-                    impl_->arrange.pickTrack();
+                    impl_->glue->arrange().pickTrack();
                     // Twice in a row on one name: type a new one.
                     const auto now = std::chrono::steady_clock::now();
                     if (row == impl_->clickedRow && now - impl_->clickedAt < std::chrono::milliseconds(500)) {
@@ -819,18 +818,18 @@ void App::frame(bool pictureOnly) {
             if (onRoll) impl_->glue->history().capture(*impl_->glue, impl_->bus);
             impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
             if (impl_->rollDrag) impl_->glue->history().beginDrag();   // the whole stroke is one undo step
-            impl_->clipDrag = onArrange && impl_->arrange.press(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
+            impl_->clipDrag = onArrange && impl_->glue->arrange().press(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
             if (!impl_->rollDrag && !impl_->clipDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
         } else if (down) {
             if (impl_->rollDrag)      impl_->roll.move(*impl_->glue, cx, cy);
-            else if (impl_->clipDrag) impl_->arrange.move(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
+            else if (impl_->clipDrag) impl_->glue->arrange().move(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
             else                      impl_->input.move(cx, cy, mods);
         } else if (impl_->prevMouseDown) {
             if (impl_->rollDrag) {
                 impl_->roll.release();
                 impl_->glue->history().endDrag();
             } else if (impl_->clipDrag) {
-                impl_->arrange.release(*impl_->glue, impl_->bus);
+                impl_->glue->arrange().release(*impl_->glue, impl_->bus);
             } else {
                 impl_->input.release();
             }

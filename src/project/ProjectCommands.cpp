@@ -470,7 +470,21 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         glue.history().finishClosing(glue, bus);
         bus.set(hem::ui::ParamId::SessionBpm, static_cast<float>(p.bpm));
         restoreClipsIntoGlue(p, glue, pick.parent_path().string());
-        // Control settings (files from before PARM existed keep the current ones).
+        // Songs from before 0.1.4 say nothing about these: they keep the
+        // strings, the 808 and the centre level they were made with.
+        for (const auto old : {hem::ui::ParamId::Song_OldStrings, hem::ui::ParamId::Song_Old808,
+                               hem::ui::ParamId::Song_OldPanLaw})
+            bus.set(old, 1.0f);
+        for (const auto knob : {hem::ui::ParamId::Phys_StringRing, hem::ui::ParamId::Phys_SubLength})
+            bus.set(knob, hem::ui::paramSpec(knob).def);
+        // Control settings (files from before PARM existed keep the current
+        // ones; the dials that started elsewhere back then go back there).
+        if (p.params.empty()) {
+            bus.set(hem::ui::ParamId::Phys_HarmonicDrive, 0.3f);
+            bus.set(hem::ui::ParamId::Phys_PitchEnvelope, 0.5f);
+            bus.set(hem::ui::ParamId::Phys_GlideTime, 0.05f);
+            bus.set(hem::ui::ParamId::Phys_WoodDamping, 0.5f);
+        }
         for (const auto& [id, v] : p.params) {
             const auto pid = static_cast<hem::ui::ParamId>(id);
             if (isSavedSetting(pid) && std::isfinite(v)) bus.set(pid, v);
@@ -482,7 +496,8 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
                std::to_string(p.audioClips.size()) + " clips" + forged +
-               (plugs.empty() ? std::string() : ", " + plugs) + ")";
+               (plugs.empty() ? std::string() : ", " + plugs) +
+               (bus.get(hem::ui::ParamId::Song_OldPanLaw) >= 0.5f ? ", an older song: it keeps its old sound" : "") + ")";
     }
 
     if (bus.consume(hem::ui::ParamId::FileBounceMaster)) {
@@ -556,7 +571,8 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
     if (std::string s = runAceStudio(glue, bus, projectDir); !s.empty())
         return s;
 
-    return {};
+    // UNDO, REDO, SPLIT and DELETE on the bottom rail.
+    return glue.arrange().buttons(glue, bus);
 }
 
 hem::ai::LyricScript parseLyricScript(const std::string& text) {

@@ -1,5 +1,7 @@
 #include "ui/ControlManifest.hpp"
 
+#include "dsp/PhysicalModels.hpp"
+
 #include <algorithm>
 #include <cmath>
 
@@ -96,6 +98,9 @@ ParamSpec paramSpec(ParamId p) noexcept {
         // 0 bar, 1 = 1/4, 2 = 1/8, 3 = 1/16, 4 = triplet
         case ParamId::SessionGrid:            return stepped(0.0f, 4.0f, 3.0f, 1.0f);
         case ParamId::SessionSnap:            return toggle(true);
+        case ParamId::Song_OldStrings:
+        case ParamId::Song_Old808:
+        case ParamId::Song_OldPanLaw:         return toggle(false);
         case ParamId::Session_SelectedTrack:
             return stepped(0.0f, static_cast<float>(kMixerChannels - 1), 0.0f, 1.0f);
 
@@ -105,7 +110,11 @@ ParamSpec paramSpec(ParamId p) noexcept {
         case ParamId::FileSave:
         case ParamId::FileImportStems:
         case ParamId::FileBounceMaster:
-        case ParamId::FileExportStems:        return trigger();
+        case ParamId::FileExportStems:
+        case ParamId::Edit_Undo:
+        case ParamId::Edit_Redo:
+        case ParamId::Edit_Split:
+        case ParamId::Edit_Delete:            return trigger();
 
         // Tab 1: Riff Repair
         case ParamId::RiffRepair_TransientSensitivity: return continuous(0.0f, 1.0f, 0.5f);
@@ -146,17 +155,21 @@ ParamSpec paramSpec(ParamId p) noexcept {
         case ParamId::OneNote_Layer2:
         case ParamId::OneNote_Layer3:
         case ParamId::OneNote_Layer4:         return trigger();
-        case ParamId::Phys_StringTension:     return continuous(0.0f, 1.0f, 0.5f);
-        case ParamId::Phys_PickPosition:      return continuous(0.0f, 1.0f, 0.25f);
-        case ParamId::Phys_BodyResonance:     return continuous(0.0f, 1.0f, 0.5f);
-        case ParamId::Phys_SubWeight:         return continuous(0.0f, 1.0f, 0.7f);
-        case ParamId::Phys_HarmonicDrive:     return continuous(0.0f, 1.0f, 0.3f);
-        case ParamId::Phys_PitchEnvelope:     return continuous(0.0f, 1.0f, 0.5f);
+        // Every dial of the panel starts at 0, except where 0 would break the
+        // sound: out of tune, silent, a tick, picked right at the bridge, no body.
+        case ParamId::Phys_StringTension:     return continuous(0.0f, 1.0f, 0.5f);    // in tune
+        case ParamId::Phys_PickPosition:      return continuous(0.0f, 1.0f, 0.25f);   // a place on the string
+        case ParamId::Phys_BodyResonance:     return continuous(0.0f, 1.0f, 0.5f);    // the wood WOOD DAMPING works on
+        case ParamId::Phys_SubWeight:         return continuous(0.0f, 1.0f, 0.7f);    // the 808's level
+        case ParamId::Phys_HarmonicDrive:     return continuous(0.0f, 1.0f, 0.0f);
+        case ParamId::Phys_PitchEnvelope:     return continuous(0.0f, 1.0f, 0.0f);
         case ParamId::Phys_ExciterType:       return toggle(false);
         case ParamId::Phys_FretBuzz:          return continuous(0.0f, 1.0f, 0.0f);
         case ParamId::Phys_SubSaturation:     return continuous(0.0f, 1.0f, 0.0f);
-        case ParamId::Phys_GlideTime:         return continuous(0.0f, 1.0f, 0.05f);
-        case ParamId::Phys_WoodDamping:       return continuous(0.0f, 1.0f, 0.5f);
+        case ParamId::Phys_GlideTime:         return continuous(0.0f, 1.0f, 0.0f);
+        case ParamId::Phys_WoodDamping:       return continuous(0.0f, 1.0f, 0.0f);
+        case ParamId::Phys_StringRing:
+        case ParamId::Phys_SubLength:         return continuous(0.0f, 1.0f, hem::dsp::kFactoryRing);
         case ParamId::Phys_Mode:              return radio(0.0f, 3.0f, 0.0f);   // 3 = 1-Note Forger instrument
         case ParamId::Keyboard_OctaveMinus:
         case ParamId::Keyboard_OctavePlus:    return trigger();
@@ -257,10 +270,15 @@ ParamMeta paramMeta(ParamId p) noexcept {
         case ParamId::SessionKey:            return m("key 0-11 major, 12-23 minor", "session");
         case ParamId::SessionGrid:           return m("grid choice", "session");
         case ParamId::SessionSnap:           return m("on/off", "session");
+        case ParamId::Song_OldStrings:
+        case ParamId::Song_Old808:
+        case ParamId::Song_OldPanLaw:        return m("set by OPEN on songs from before 0.1.4", "session");
         case ParamId::Session_SelectedTrack: return m("track index", "session");
         case ParamId::FileNew: case ParamId::FileOpen: case ParamId::FileSave:
         case ParamId::FileImportStems: case ParamId::FileBounceMaster: case ParamId::FileExportStems:
             return m("trigger", "file");
+        case ParamId::Edit_Undo: case ParamId::Edit_Redo: case ParamId::Edit_Split: case ParamId::Edit_Delete:
+            return m("trigger", "edit");
         case ParamId::RiffRepair_TransientSensitivity: return m("amount 0..1", "riff-lab");
         case ParamId::RiffRepair_WsolaQuantize:        return m("strength 0..1", "riff-lab");
         case ParamId::RiffRepair_WsolaSwing:           return m("swing 0.5 straight .. 0.75", "riff-lab");
@@ -301,6 +319,8 @@ ParamMeta paramMeta(ParamId p) noexcept {
         case ParamId::Phys_SubSaturation:  return m("amount 0..1", "instrument");
         case ParamId::Phys_GlideTime:      return m("0..1 = 0..0.5 s", "instrument");
         case ParamId::Phys_WoodDamping:    return m("amount 0..1", "instrument");
+        case ParamId::Phys_StringRing:
+        case ParamId::Phys_SubLength:      return m("0..1 = 0.25..12 s to fall 60 dB", "instrument");
         case ParamId::Phys_Mode:           return m("instrument choice", "instrument");
         case ParamId::Keyboard_OctaveMinus: case ParamId::Keyboard_OctavePlus:
             return m("trigger", "keyboard");

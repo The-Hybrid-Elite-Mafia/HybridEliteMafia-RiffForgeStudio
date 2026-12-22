@@ -67,8 +67,8 @@ void noteProblems(Problems* list, const Problems& found) {
 // before rendering. Plugins that could not be copied are added to `problems`.
 //
 // Exactly `frames` frames are rendered when `ringOut` is false. With
-// `ringOut`, no new notes start from `frames` on, kMaxTailSeconds more are
-// rendered, and the result is cut just after the last sample above -100
+// `ringOut`, no new notes start from `frames` on, kMaxTailSeconds more (or
+// half as long again as the longest string or 808, if that is more) are rendered, and the result is cut just after the last sample above -100
 // dBFS (never shorter than `frames`). The whole tail is always rendered:
 // echoes come after gaps of silence, so a quiet moment is not the end.
 void renderToStereo(const hem::ui::EngineGlue& live,
@@ -95,8 +95,11 @@ void renderToStereo(const hem::ui::EngineGlue& live,
                            hem::audio::AudioIo::Mode::Offline);
     if (ringOut) io.setTriggerEnd(frames);
 
+    // Long enough for the last 808 or string to die away as well.
+    const auto   forge = offline.forgeParams();
+    const double tail  = std::max(kMaxTailSeconds, 1.5 * static_cast<double>(std::max(forge.stringRing, forge.subRing)));
     const std::size_t maxFrames = ringOut
-        ? songFrames + static_cast<std::size_t>(kMaxTailSeconds * sr)
+        ? songFrames + static_cast<std::size_t>(tail * sr)
         : songFrames;
     constexpr float   kSilent   = 1.0e-5f;   // -100 dBFS
 

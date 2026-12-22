@@ -8,6 +8,7 @@
 #include "core/DbHelpers.hpp"
 #include "daw/ClipEdit.hpp"
 #include "ui/ArrangeEditor.hpp"
+#include "ui/ControlInput.hpp"
 #include "ui/FaceFeed.hpp"
 #include "ui/FaceLayout.hpp"
 #include "ui/PianoRollView.hpp"
@@ -89,7 +90,7 @@ using hem::ui::SongHistory;
 // the window makes. At 120 BPM and 13 bars across, a bar is 57.5 px.
 struct Desk : Session {
     hem::ui::FaceFeed face;
-    ArrangeEditor     arrange;
+    ArrangeEditor&    arrange = glue.arrange();
     std::string       said;
 
     Desk() { tick(); }
@@ -226,6 +227,65 @@ void clipGates() {
     check(d.clips(0) == 1 && d.at(0).lengthSamples == 192000, "EDIT clips: Delete removes the selected piece", d.song());
     d.undo(); d.undo();
     check(d.song() == start && d.history().redoSteps() == 2, "UNDO: the piece comes back and the split closes", d.song());
+}
+
+// UNDO, REDO, SPLIT and DELETE on the bottom rail, clicked where they are drawn.
+void buttonGates() {
+    using hem::ui::Tab;
+    Desk d;
+    hem::ui::ControlInput mouse(d.bus);
+    // Clicks the button of that name on that page; false if it is not there.
+    const auto click = [&](Tab tab, const char* name) {
+        std::size_t n = 0;
+        const auto* all = hem::ui::controlManifest(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            if (all[i].tab != tab || all[i].name != name) continue;
+            const auto& r = all[i].rect;
+            const double cx = r.x + r.w * 0.5, cy = r.y + r.h * 0.5;
+            const bool lanes = d.arrange.press(d.glue, d.bus, d.face.state(), cx, cy);   // the app asks here first
+            const bool hit = !lanes && mouse.press(tab, cx, cy) == &all[i];
+            mouse.release();
+            d.said = hem::project::dispatchFileCommands(d.glue, d.bus, "build/_edit_buttons");   // once per frame in the app
+            d.tick();
+            return hit;
+        }
+        return false;
+    };
+    addTone(d, "banjo", 220.0, 8.0);
+    addTone(d, "slide", 330.0, 8.0);
+    d.tick();
+    const auto start = d.song();
+
+    check(click(Tab::ArrangeRiffLab, "Edit.Split") && d.song() == start && d.said.find("click a clip first") != std::string::npos,
+          "SPLIT button: with no clip picked it cuts nothing and says what to do", d.said);
+    d.click(d.x(100000), d.y(0));
+    d.glue.transport().setPositionSamples(192000);
+    const bool split = click(Tab::ArrangeRiffLab, "Edit.Split");
+    check(split && d.clips(0) == 2 && d.at(0, 0).lengthSamples == 192000 && d.at(0, 1).timelineStartSamples == 192000 &&
+              d.at(0, 1).sourceOffsetSamples == 192000 && d.clips(1) == 1,
+          "SPLIT button: cuts the picked clip at the playhead", d.song());
+    const auto cut = d.song();
+    const bool removed = click(Tab::ArrangeRiffLab, "Edit.Delete");
+    check(removed && d.clips(0) == 1 && d.at(0).lengthSamples == 192000 && d.clips(1) == 1,
+          "DELETE button: removes the picked piece and nothing else", d.song());
+    const auto less = d.song();
+
+    bool every = true;
+    std::string where;
+    for (const Tab tab : {Tab::ArrangeRiffLab, Tab::ConsoleMixer, Tab::InstrumentForge, Tab::BeatPianoRoll, Tab::AceStepStudio}) {
+        const bool u1 = click(tab, "Edit.Undo") && d.song() == cut;
+        const bool u2 = click(tab, "Edit.Undo") && d.song() == start;
+        const bool r1 = click(tab, "Edit.Redo") && d.song() == cut;
+        const bool r2 = click(tab, "Edit.Redo") && d.song() == less;
+        const bool only = tab == Tab::ArrangeRiffLab || (!click(tab, "Edit.Split") && !click(tab, "Edit.Delete"));
+        if (!(u1 && u2 && r1 && r2 && only)) { every = false; where += " page " + std::to_string(static_cast<int>(tab) + 1); }
+    }
+    check(every, "UNDO and REDO buttons: two steps back and two forward, on all five pages", where);
+
+    d.bus.set(ParamId::Session_SelectedTrack, 1.0f);
+    d.arrange.pickTrack();
+    check(click(Tab::ArrangeRiffLab, "Edit.Delete") && d.tracks() == 1, "DELETE button: with a track name picked it removes the track", d.song());
+    check(click(Tab::ArrangeRiffLab, "Edit.Undo") && d.song() == less, "UNDO button: and brings it back", d.song());
 }
 
 void snapGates() {
@@ -669,6 +729,7 @@ void untouchedGates() {
 void runEditGates() {
     clipGates();
     trackGates();
+    buttonGates();
     snapGates();
     rollSnapGates();
     recordingGates();

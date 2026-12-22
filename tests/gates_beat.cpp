@@ -196,6 +196,7 @@ void gate_PatternLengthAndResolution() {
     // 120 BPM: 1/16 step = 0.125 s. Hit on step 0 only; pattern length 8
     // wraps after 1 s, length 32 after 4 s.
     BeatRig len8;  len8.bus.set(beatStepParam(0, 0), 1.0f);
+    len8.bus.set(ParamId::Phys_SubLength, 0.0f);   // the first hit is gone before the second
     len8.bus.set(ParamId::Beat_PatternLength, 8.0f);
     const auto v8 = len8.render(1.3);
     const std::size_t second8 = firstHit(v8, static_cast<std::size_t>(0.9 * kSr), 0.02f);

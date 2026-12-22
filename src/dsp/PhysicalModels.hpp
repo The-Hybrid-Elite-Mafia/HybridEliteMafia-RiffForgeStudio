@@ -8,6 +8,34 @@
 
 namespace hem::dsp {
 
+// A knob position 0..1 as the time a note takes to fall 60 dB: 0.25 s to
+// 12 s, 4 s at the factory setting.
+inline constexpr float kFactoryRing = 0.7162f;
+float ringSecondsOf(float knob) noexcept;
+
+// Tone-preserving loudness for tanh(x * g) / g: what to multiply it by so
+// that a sine of amplitude `level` keeps its loudness.
+float driveMakeup(double g, double level) noexcept;
+
+// When a new note takes the place of one that still sounds, the old one's
+// last level glides to zero over a few milliseconds instead of jumping there.
+class CutTail {
+public:
+    void setSampleRate(double sr) noexcept;
+    void start(float lastLevel) noexcept { v_ = lastLevel; }
+    bool active() const noexcept { return v_ != 0.0f; }
+    float next() noexcept {
+        const float out = v_;
+        v_ *= k_;
+        if (v_ < 1.0e-7f && v_ > -1.0e-7f) v_ = 0.0f;
+        return out;
+    }
+
+private:
+    float v_ = 0.0f;
+    float k_ = 0.9896f;
+};
+
 // -----------------------------------------------------------------------
 // Karplus-Strong plucked-string waveguide.
 // Tuned for electric/acoustic banjo, Les Paul, slide guitar.
@@ -23,11 +51,15 @@ public:
     // call it during setup, never from the audio thread.
     void setSampleRate(double sr);
 
-    // Pluck the string. pitchHz sets the fundamental; brightness in [0..1]
-    // controls the damping (higher = brighter), pickPosition in [0..1]
-    // shifts the exciter spectrum, tension in (0..kMaxTension] scales
+    // Pluck the string. pitchHz sets the fundamental, pickPosition in
+    // [0..1] shifts the exciter spectrum, tension in (0..kMaxTension] scales
     // delay-line length. Real-time safe: reuses storage sized by
     // setSampleRate().
+    // `ringSeconds` is how long the note takes to fall 60 dB (very high notes
+    // die sooner, as on a real string) and `drive` in [0..1] adds harmonics
+    // without changing that. ringSeconds 0 is the string of songs saved
+    // before 0.1.4: `brightness` in [0..1] sets its damping, and there is no
+    // drive.
     // `velocity` (0..1) scales the pluck's loudness; the timbral args are
     // unchanged by it. `exciterType` in [0..1] blends the seed from white
     // noise (0) toward a single impulse (1); `fretBuzz` in [0..1] adds a
@@ -36,11 +68,12 @@ public:
     // beat engine's banjo keeps its exact timbre.
     void pluck(float pitchHz, float brightness = 0.5f, float pickPosition = 0.5f,
                float tension = 1.0f, float velocity = 1.0f,
-               float exciterType = 0.0f, float fretBuzz = 0.0f) noexcept;
+               float exciterType = 0.0f, float fretBuzz = 0.0f,
+               float ringSeconds = 0.0f, float drive = 0.0f) noexcept;
 
     bool  active() const noexcept { return active_; }
     float process() noexcept;
-    void  stop() noexcept { active_ = false; writeIdx_ = 0; }
+    void  stop() noexcept { active_ = false; writeIdx_ = 0; last_ = 0.0f; tail_.start(0.0f); }
 
     // Bend the ringing string: the loop is read `ratio` times faster
     // (2 = an octave up, 0.5 = an octave down, clamped to what the line
@@ -62,6 +95,10 @@ private:
     double             delay_        = 0.0;
     float              damping_      = 0.5f;
     float              fretBuzz_     = 0.0f;
+    float              driveIn_      = 1.0f;   // Harmonic Drive: into tanh, and back
+    float              driveOut_     = 1.0f;
+    float              last_         = 0.0f;   // the last sample that came out
+    CutTail            tail_{};
     int                silentRun_    = 0;
     bool               active_       = false;
 };
@@ -165,11 +202,21 @@ private:
 
 class Sub808 {
 public:
-    void setSampleRate(double sr) noexcept { sampleRate_ = (sr > 0.0) ? sr : 48000.0; }
+    void setSampleRate(double sr) noexcept {
+        sampleRate_ = (sr > 0.0) ? sr : 48000.0;
+        tail_.setSampleRate(sampleRate_);
+    }
 
     // Trigger an 808 note at `pitchHz` with sub weight (0..1) and drive (0..1).
+    // `ringSeconds` is how long the held note takes to fall 60 dB. 0 is the
+    // 808 of songs saved before 0.1.4: gone in a quarter second, key or no key.
     void trigger(float pitchHz, float subWeight = 0.8f, float drive = 0.3f,
-                 float pitchEnvAmount = 0.5f, float velocity = 1.0f) noexcept;
+                 float pitchEnvAmount = 0.5f, float velocity = 1.0f,
+                 float ringSeconds = 0.0f) noexcept;
+
+    // The key came up: the note fades away in a quarter second.
+    static constexpr float kReleaseSeconds = 0.24f;
+    void release() noexcept;
 
     // Retune a sounding note without re-triggering it: lets a caller slew
     // the pitch for portamento/glide. Real-time safe.
@@ -177,7 +224,7 @@ public:
 
     bool  active() const noexcept { return active_; }
     float process() noexcept;
-    void  stop() noexcept { active_ = false; }
+    void  stop() noexcept { active_ = false; last_ = 0.0f; tail_.start(0.0f); }
 
 private:
     double sampleRate_   = 48000.0;
@@ -189,6 +236,9 @@ private:
     float  subWeight_    = 0.8f;
     float  amp_          = 0.0f;
     float  ampDecay_     = 0.9999f;
+    float  last_         = 0.0f;    // the last sample that came out
+    CutTail tail_{};
+    bool   rings_        = false;   // LENGTH and the key set how the note dies
     bool   active_       = false;
 };
 

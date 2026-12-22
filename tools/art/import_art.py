@@ -217,9 +217,109 @@ def pieces():
         write_png(os.path.join(OUT_SKINS, name + ".png"), crop)
         print(f"  {name:22s} {crop.shape[1]}x{crop.shape[0]}")
 
+# ---- Instrument Forge: two rows of four knobs ------------------------------
+# Steven's plate has two rows of three knob holes. This cuts two rows of four
+# from the same metal, holes and lettering. All numbers are in the art's own
+# 3840x2160 pixels (twice the canvas).
+HOLE_R   = 95                              # the hole's rim
+HOLE_FAR = 112                             # where its shadow has gone
+OLD_X    = (2387, 2800, 3221)
+NEW_X    = (2382, 2664, 2948, 3230)        # src/ui/ControlManifest.cpp, pcx
+ROW_Y    = (1026, 1290)
+NAME_Y   = ((1121, 1153), (1384, 1416))    # the band each row of names sits in
+NAMES    = (((2261, 2508), (2694, 2911), (3088, 3358)),   # STRING TENSION, PICK POSITION, BODY RESONANCE
+            ((2262, 2508), (2673, 2932), (3099, 3348)))   # 808 SUB WEIGHT, HARMONIC DRIVE, PITCH ENVELOPE
+NAME_SIZE = 0.92                           # eight names a row need a little more air
+# The two new names, spelled with letters cut from the old ones: (row, first, last, gap after).
+STRING_RING = ((0, 2260, 2368, 10), (0, 2298, 2368, 0))
+SUB_LENGTH  = ((1, 2261, 2315, 9), (1, 3274, 3290, 2), (1, 3257, 3272, 2), (1, 3214, 3234, 2),
+               (1, 2447, 2466, 2), (1, 2490, 2509, 1), (1, 2469, 2489, 0))
+
+def bare_metal(img, hole):
+    """Fill `hole` with the brushed metal beside it, mirrored in along each
+    row and blended in the middle, so the grain runs on without a seam."""
+    out = img.copy()
+    h, w, _ = img.shape
+    for y in range(h):
+        xs = np.nonzero(hole[y])[0]
+        if xs.size == 0:
+            continue
+        for run in np.split(xs, np.nonzero(np.diff(xs) > 1)[0] + 1):
+            a, b = int(run[0]) - 1, int(run[-1]) + 1
+            free = ~hole[y]
+            left = right = 0
+            while a - left >= 0 and free[a - left]:   left += 1
+            while b + right < w and free[b + right]:  right += 1
+            i = np.arange(a + 1, b)
+            def fold(d, n):                 # walk into the clean side and back
+                d = d % (2 * n)
+                return np.where(d < n, d, 2 * n - 1 - d)
+            l = img[y, a - fold(i - a, left)] if left else None
+            r = img[y, b + fold(b - i, right)] if right else None
+            if l is None or r is None:
+                out[y, i] = r if l is None else l
+                continue
+            mid  = a + (b - a) * left / (left + right)
+            soft = 0.45 * min(mid - a, b - mid)
+            k = np.clip((i - mid) / (2 * soft) + 0.5, 0, 1)[:, None]
+            k = k * k * (3 - 2 * k)
+            out[y, i] = (1 - k) * l + k * r
+    return out
+
+def forge_plate(im):
+    x0, x1, y0, y1 = 2206, 3420, 904, 1424   # between the switch columns, screws left out
+    full = np.asarray(im).astype(np.float64)
+    img  = full[y0:y1, x0:x1].copy()
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    hole = np.zeros(img.shape[:2], bool)
+    for cy in ROW_Y:
+        for cx in OLD_X:
+            hole |= (np.abs(xx - cx) <= HOLE_FAR) & (np.abs(yy - cy) <= HOLE_FAR)
+    for (ny0, ny1), names in zip(NAME_Y, NAMES):
+        for a, b in names:
+            hole |= (xx >= a - 9) & (xx <= b + 9) & (yy >= ny0 - 4) & (yy <= ny1 + 4)
+    metal = bare_metal(img, hole)
+    ink   = img - metal                      # what stood on the metal: rims, shadows, letters
+    out   = metal.copy()
+
+    r = lambda cx, cy: np.hypot(xx - cx, yy - cy)
+    for row, cy in enumerate(ROW_Y):
+        for new, old in zip(NEW_X, (OLD_X[0], OLD_X[1], OLD_X[1], OLD_X[2])):
+            k = np.clip((HOLE_FAR - r(new, cy)) / (HOLE_FAR - HOLE_R - 3), 0, 1)
+            k = k * np.clip((NAME_Y[row][0] - yy) / 2, 0, 1)      # the old name is right below
+            moved = np.roll(img, new - old, axis=1)
+            out = out * (1 - k[..., None]) + moved * k[..., None]
+
+    def strip(row, a, b):
+        ny0, ny1 = NAME_Y[row]
+        return ink[ny0 - y0:ny1 - y0, a - x0:b + 1 - x0]
+    def spell(parts):
+        cut = []
+        for row, a, b, gap in parts:
+            cut.append(strip(row, a, b))
+            if gap: cut.append(np.zeros((cut[-1].shape[0], gap, 3)))
+        return np.concatenate(cut, axis=1)
+    whole = lambda row, n: strip(row, NAMES[row][n][0] - 3, NAMES[row][n][1] + 3)
+    rows = ((whole(0, 0), spell(STRING_RING), whole(0, 1), whole(0, 2)),
+            (whole(1, 0), spell(SUB_LENGTH), whole(1, 1), whole(1, 2)))
+    for row, names in enumerate(rows):
+        for cx, name in zip(NEW_X, names):
+            h, w = name.shape[:2]
+            nh, nw = round(h * NAME_SIZE), round(w * NAME_SIZE)
+            small = np.dstack([np.asarray(Image.fromarray(name[..., c].astype(np.float32), "F")
+                                          .resize((nw, nh), Image.LANCZOS)) for c in range(3)])
+            ty = NAME_Y[row][0] - y0 + (h - nh) // 2
+            tx = cx - x0 - nw // 2
+            out[ty:ty + nh, tx:tx + nw] += small
+    full[y0:y1, x0:x1] = out
+    return Image.fromarray(np.clip(full + 0.5, 0, 255).astype(np.uint8), "RGB")
+
 def plates():
     for src, dst in PLATES:
-        im = load(src).resize((1920, 1080), Image.LANCZOS)
+        im = load(src)
+        if src == "plate_forge":
+            im = forge_plate(im)
+        im = im.resize((1920, 1080), Image.LANCZOS)
         arr = np.asarray(im.convert("RGBA"))
         write_png(os.path.join(OUT_PLATES, dst), arr)
         print(f"  plate {dst}")

@@ -26,6 +26,11 @@ struct ForgeParams {
     int   mode          = 0;   // 0 plucked string, 1 bowed fiddle, 2 808 sub
     float pitchBend     = 0.0f;  // pitch wheel -1..+1 = -2..+2 semitones, live
     float modWheel      = 0.0f;  // mod wheel 0..1: vibrato depth (0..+-50 cents, 5.5 Hz), live
+    // How long a string and a held 808 take to fall 60 dB, in seconds. 0 = as
+    // in songs saved before 0.1.4: Harmonic Drive sets the string's ring, and
+    // the 808 is gone in a quarter second.
+    float stringRing    = 4.0f;
+    float subRing       = 4.0f;
 };
 
 // A lock-free single-producer/single-consumer queue of note events. The UI
@@ -77,7 +82,8 @@ private:
 // other method reuses it.
 class KeyboardSynth {
 public:
-    static constexpr int kMaxVoices = 6;
+    static constexpr int kMaxVoices = 12;
+    static constexpr int kOldVoices = 6;   // what songs saved before 0.1.4 play with
 
     // Allocates the voices' delay lines. Call during setup, not on audio.
     void setSampleRate(double sr);
@@ -110,10 +116,13 @@ private:
         float         targetHz = 0.0f;
         float         startHz = 0.0f;   // the pitch the string was plucked at
         float         lastSetHz = 0.0f; // last pitch sent to the model
+        std::uint64_t startedAt = 0;
+        float         last    = 0.0f;   // the last sample that came out
         bool          active() const noexcept { return ks.active() || bow.active() || sub.active(); }
     };
 
-    int  pickVoice() noexcept;
+    int  pickOldVoice() const noexcept;
+    int  pickVoice(int midiNote) const noexcept;
     void recomputeBody() noexcept;
 
     double                         sr_ = 48000.0;
@@ -130,6 +139,7 @@ private:
     float                          lastSat_    = 0.0f;
     bool                           bodyDirty_  = true;
     double                         vibPhase_   = 0.0;   // vibrato LFO, 0..1
+    CutTail                        tail_{};             // of a voice taken for a new note
 };
 
 } // namespace hem::dsp

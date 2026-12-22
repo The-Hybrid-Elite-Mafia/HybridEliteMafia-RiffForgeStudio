@@ -294,7 +294,7 @@ void Timeline::renderBlockFrom(const TimelineSnapshot& s,
         if (tr.mute)             continue;
         if (soloing && !tr.solo) continue;
         TrackMix m;
-        panGains(tr.pan, tr.gain, m.l0, m.r0);
+        trackPanGains(tr.pan, tr.gain, m.l0, m.r0);
         m.l1 = m.l0;
         m.r1 = m.r0;
         mixTrack(tr, tlStart, numFrames, outStereo, m);

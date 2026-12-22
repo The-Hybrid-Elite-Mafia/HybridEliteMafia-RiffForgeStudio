@@ -4,9 +4,10 @@
 //
 // Starts the app, drags files onto it from another window, moves, trims,
 // fades, splits and deletes clips, renames and deletes tracks, clicks SNAP,
-// presses Ctrl+Z and Ctrl+Y. After every edit it presses SAVE and reads the
-// saved song from outside, so the app is not asked how it did. With HEM
-// plugins installed it also opens their windows and counts how often
+// presses Ctrl+Z and Ctrl+Y, clicks UNDO, REDO, SPLIT and DELETE and turns
+// the eight knobs of the instrument panel. After every edit it presses SAVE
+// and reads the saved song from outside, so the app is not asked how it did.
+// With HEM plugins installed it also opens their windows and counts how often
 // RiffForge's own picture still changes.
 //
 // `--drag-by helper` is for a rehearsal in Wine, whose own drag does not reach
@@ -335,6 +336,34 @@ struct App {
         wait(1000);
         front();
     }
+    // A control of the faceplate, by its name on that page.
+    static hem::ui::Rect place(hem::ui::Tab tab, std::string_view name) {
+        std::size_t n = 0;
+        const auto* all = hem::ui::controlManifest(n);
+        for (std::size_t i = 0; i < n; ++i)
+            if (all[i].tab == tab && all[i].name == name) return all[i].rect;
+        return {};
+    }
+    void press(hem::ui::Tab tab, std::string_view name) const {
+        const auto r = place(tab, name);
+        click(r.x + r.w * 0.5, r.y + r.h * 0.5, 350);
+    }
+    Shot see(const hem::ui::Rect& r) const { return grab(sx(r.x), sy(r.y), sx(r.x + r.w) - sx(r.x), sy(r.y + r.h) - sy(r.y)); }
+    // BOUNCE on the ARRANGE page; copies the file to `to`.
+    hem::project::WavBuffer bounce(const fs::path& to) const {
+        const auto before = files(".wav");
+        click(1663, 132);
+        fs::path made;
+        for (int i = 0; i < 300 && made.empty(); ++i) {
+            wait(100);
+            for (const auto& f : files(".wav"))
+                if (before.count(f) == 0) made = f;
+        }
+        wait(1500);
+        std::error_code ec;
+        fs::copy_file(made, to, fs::copy_options::overwrite_existing, ec);
+        return ec ? hem::project::WavBuffer{} : hem::project::readWav(to.string());
+    }
     void undo(int n = 1) const { while (n-- > 0) key('Z', true); }
     void redo(int n = 1) const { while (n-- > 0) key('Y', true); }
 
@@ -475,21 +504,9 @@ void clipClicks(App& a) {
     a.drag(X(5), Y(2), X(9), Y(1));
     p = a.save(&s);
     std::ofstream(g_out / "song.txt") << s << "\n";
-    const auto before = a.files(".wav");
-    a.click(1663, 132);
-    fs::path bounce;
-    for (int i = 0; i < 300 && bounce.empty(); ++i) {
-        wait(100);
-        for (const auto& f : a.files(".wav"))
-            if (before.count(f) == 0) bounce = f;
-    }
-    wait(1500);
-    std::error_code ec;
-    fs::copy_file(bounce, g_out / "bounce.wav", fs::copy_options::overwrite_existing, ec);
     float peak = 0.0f;
-    if (!ec)
-        for (const auto& ch : hem::project::readWav((g_out / "bounce.wav").string()).channels)
-            for (const float v : ch) peak = std::max(peak, std::fabs(v));
+    for (const auto& ch : a.bounce(g_out / "bounce.wav").channels)
+        for (const float v : ch) peak = std::max(peak, std::fabs(v));
     check(peak > 0.05f && peak < 1.0f, std::format("BOUNCE: the edited song is written, loudest peak {:.3f}", peak), s);
     picture("song_to_compare");
 }
@@ -528,6 +545,103 @@ void snapClicks(App& a) {
     a.undo();
     p = a.save(&s);
     check(p.tracks.size() == 3, "UNDO: one step takes all four off", s);
+}
+
+// UNDO, REDO, SPLIT and DELETE on the bottom rail.
+void buttonClicks(App& a) {
+    using hem::ui::Tab;
+    std::string s;
+    if (!threeTracks(a)) return;
+    a.press(Tab::ArrangeRiffLab, "Transport.Play");
+    wait(3000);
+    a.press(Tab::ArrangeRiffLab, "Transport.Pause");
+    a.click(X(6), Y(1));
+    a.press(Tab::ArrangeRiffLab, "Edit.Split");
+    auto p = a.save(&s);
+    std::vector<double> starts;
+    double all = 0.0;
+    for (const auto& c : p.audioClips)
+        if (c.trackIndex == 1) {
+            starts.push_back(static_cast<double>(c.timelineStartSamples) / 48000.0);
+            all += static_cast<double>(c.lengthSamples) / 48000.0;
+        }
+    std::sort(starts.begin(), starts.end());
+    const double cut = starts.size() == 2 ? starts[1] : 0.0;
+    check(starts.size() == 2 && cut > 1.5 && cut < 6.0 && std::fabs(all - 8.0) < 0.001 && has(p, 0, {{0, 8}}) && has(p, 2, {{0, 8}}),
+          fmt("SPLIT button: cuts the picked clip at the playhead, {:.3f} s", cut), s);
+    picture("split_button");
+    a.press(Tab::ArrangeRiffLab, "Edit.Delete");
+    p = a.save(&s);
+    check(has(p, 1, {{0, cut}}) && has(p, 0, {{0, 8}}), "DELETE button: removes the picked piece", s);
+    // Each page: UNDO twice there, look, REDO twice there, look.
+    const int tabX[5] = {583, 783, 980, 1182, 1450};
+    for (int i = 0; i < 5; ++i) {
+        const auto tab = static_cast<Tab>(i);
+        if (i > 0) a.click(tabX[i], 214, 500);
+        if (i > 0) picture("page_" + std::to_string(i + 1));
+        a.press(tab, "Edit.Undo");
+        a.press(tab, "Edit.Undo");
+        if (i > 0) a.click(583, 212, 500);
+        p = a.save(&s);
+        const bool back = has(p, 1, {{0, 8}});
+        if (i > 0) a.click(tabX[i], 214, 500);
+        a.press(tab, "Edit.Redo");
+        a.press(tab, "Edit.Redo");
+        if (i > 0) a.click(583, 212, 500);
+        p = a.save(&s);
+        check(back && has(p, 1, {{0, cut}}), fmt("UNDO and REDO buttons on page {}: two steps back and two forward", i + 1), s);
+    }
+}
+
+// The eight knobs of the instrument panel: each is dragged, has to look
+// different after it, and has to be in the saved song. Then the two that set
+// how long notes ring are heard in the bounce.
+void knobClicks(App& a) {
+    using hem::ui::ParamId;
+    using hem::ui::Tab;
+    std::string s;
+    const auto value = [](const HemProject& p, ParamId id) {
+        for (const auto& [k, v] : p.params)
+            if (k == static_cast<std::int32_t>(id)) return static_cast<double>(v);
+        return -1.0;
+    };
+    const auto length = [](const hem::project::WavBuffer& w) { return static_cast<double>(w.numFrames()) / 48000.0; };
+    a.click(1182, 214, 500);
+    a.press(Tab::BeatPianoRoll, "Beat.GenCountryTrap");
+    a.click(583, 212, 500);
+    const double asBuilt = length(a.bounce(g_out / "beat_factory.wav"));
+    const auto first = a.save(&s);
+    const struct { const char* name; ParamId id; double by; } knobs[] = {
+        {"Phys.StringTension", ParamId::Phys_StringTension, 40},   {"Phys.StringRing", ParamId::Phys_StringRing, -400},
+        {"Phys.PickPosition", ParamId::Phys_PickPosition, 40},     {"Phys.BodyResonance", ParamId::Phys_BodyResonance, 40},
+        {"Phys.SubWeight", ParamId::Phys_SubWeight, -40},          {"Phys.SubLength", ParamId::Phys_SubLength, -400},
+        {"Phys.HarmonicDrive", ParamId::Phys_HarmonicDrive, 40},   {"Phys.PitchEnvelope", ParamId::Phys_PitchEnvelope, 40}};
+    a.click(980, 214, 500);
+    a.point(960, 1040);
+    wait(300);
+    picture("instrument_page");
+    std::vector<bool> turned;
+    for (const auto& k : knobs) {
+        const auto r = App::place(Tab::InstrumentForge, k.name);
+        const double cx = r.x + r.w * 0.5, cy = r.y + r.h * 0.5;
+        const Shot was = a.see(r);
+        a.drag(cx, cy, cx, std::clamp(cy - k.by, 5.0, 1075.0));
+        a.point(960, 1040);
+        wait(200);
+        turned.push_back(a.see(r).rgba != was.rgba);
+    }
+    picture("knobs_turned");
+    a.click(583, 212, 500);
+    const auto p = a.save(&s);
+    for (std::size_t i = 0; i < std::size(knobs); ++i) {
+        const double from = value(first, knobs[i].id), to = value(p, knobs[i].id);
+        check(turned[i] && from >= 0.0 && (knobs[i].by > 0 ? to > from + 0.05 : to < from - 0.05) && to >= 0.0,
+              fmt("KNOB {}: turns on the screen and in the song, {:.2f} to {:.2f}", knobs[i].name, from, to));
+    }
+    const double shortened = length(a.bounce(g_out / "beat_short.wav"));
+    check(asBuilt > shortened + 2.0 && shortened > 3.9,
+          fmt("KNOBS STRING RING and 808 LENGTH: the bounced beat rings out {:.2f} s at the factory setting, {:.2f} s with both turned down",
+              asBuilt - 4.0, shortened - 4.0));
 }
 
 // How often a small part of the app's picture (the running time readout)
@@ -675,7 +789,8 @@ int main(int argc, char** argv) {
     const bool plugins = fs::exists(fs::path(common) / "VST3" / "HEM Dark Matter.vst3", ec);
 
     const std::pair<const char*, std::function<void(App&)>> parts[] = {
-        {"clips", clipClicks}, {"drop_and_snap", snapClicks}, {"tracks", [&](App& a) { trackClicks(a, plugins); }}};
+        {"clips", clipClicks}, {"drop_and_snap", snapClicks}, {"buttons", buttonClicks}, {"knobs", knobClicks},
+        {"tracks", [&](App& a) { trackClicks(a, plugins); }}};
     for (const auto& [name, run] : parts) {
         if (!only.empty() && only != name) continue;
         line(std::string("---- ") + name);

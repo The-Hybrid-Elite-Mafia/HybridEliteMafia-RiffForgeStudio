@@ -7,12 +7,41 @@
 
 namespace hem::dsp {
 
+namespace {
+
+// Per-sample gain that falls 60 dB in `seconds`.
+float decayPerSample(double seconds, double sr) noexcept {
+    return static_cast<float>(std::pow(10.0, -3.0 / std::max(1.0, seconds * sr)));
+}
+
+} // namespace
+
+float ringSecondsOf(float knob) noexcept {
+    return 0.25f * std::pow(48.0f, std::clamp(knob, 0.0f, 1.0f));
+}
+
+float driveMakeup(double g, double level) noexcept {
+    constexpr int kSteps = 64;
+    double eIn = 0.0, eOut = 0.0;
+    for (int i = 0; i < kSteps; ++i) {
+        const double x = level * std::sin(2.0 * 3.14159265358979 * (i + 0.5) / kSteps);
+        const double y = std::tanh(x * g) / g;
+        eIn += x * x; eOut += y * y;
+    }
+    return static_cast<float>(std::sqrt(eIn / std::max(eOut, 1e-30)));
+}
+
+void CutTail::setSampleRate(double sr) noexcept {
+    k_ = static_cast<float>(std::exp(-1.0 / (0.002 * std::max(1.0, sr))));
+}
+
 // ---- KarplusStrong --------------------------------------------------------
 
 KarplusStrong::KarplusStrong() { reserveLines(); }
 
 void KarplusStrong::setSampleRate(double sr) {
     sampleRate_ = (sr > 0.0) ? sr : 48000.0;
+    tail_.setSampleRate(sampleRate_);
     reserveLines();
 }
 
@@ -25,7 +54,10 @@ void KarplusStrong::reserveLines() {
 }
 
 void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, float tension,
-                          float velocity, float exciterType, float fretBuzz) noexcept {
+                          float velocity, float exciterType, float fretBuzz,
+                          float ringSeconds, float drive) noexcept {
+    const bool rings = ringSeconds > 0.0f;
+    tail_.start(rings && active_ ? last_ : 0.0f);
     velocity    = std::clamp(velocity, 0.0f, 1.0f);
     exciterType = std::clamp(exciterType, 0.0f, 1.0f);
     fretBuzz_   = std::clamp(fretBuzz, 0.0f, 1.0f);
@@ -68,6 +100,19 @@ void KarplusStrong::pluck(float pitchHz, float brightness, float pickPosition, f
     period_    = len;
     exactPeriod_ = std::clamp(period, 2.0, static_cast<double>(cap - 2));
     delay_     = exactPeriod_;
+    driveIn_   = 1.0f;
+    driveOut_  = 1.0f;
+    if (rings) {
+        // The loop goes round once a period: lose that period's share of 60 dB.
+        damping_ = static_cast<float>(std::pow(
+            10.0, -3.0 * exactPeriod_ / (sampleRate_ * static_cast<double>(ringSeconds))));
+        const double d = std::clamp(static_cast<double>(drive), 0.0, 1.0);
+        if (d > 0.0) {
+            const double g = 1.0 + 12.0 * d * d;   // a ringing string sits near 0.1
+            driveIn_  = static_cast<float>(g);
+            driveOut_ = driveMakeup(g, 0.1) / driveIn_;
+        }
+    }
     silentRun_ = 0;
     active_    = true;
 }
@@ -101,6 +146,11 @@ float KarplusStrong::process() noexcept {
         const float driven = std::tanh(out * (1.0f + 6.0f * fretBuzz_));
         out = (1.0f - fretBuzz_) * out + fretBuzz_ * driven;
     }
+    // Harmonic Drive works on what comes off the string, not on the string:
+    // it cannot change how long the note rings. Off, it changes no bit.
+    if (driveIn_ > 1.0f) out = std::tanh(out * driveIn_) * driveOut_;
+    if (tail_.active()) out += tail_.next();
+    last_ = out;
     const float next = damping_ * 0.5f * (cur + nxt);
     line_[writeIdx_] = next;
     writeIdx_ = (writeIdx_ + 1) % cap;
@@ -224,7 +274,9 @@ float BowedString::process() noexcept {
 }
 
 void Sub808::trigger(float pitchHz, float subWeight, float drive, float pitchEnvAmount,
-                     float velocity) noexcept {
+                     float velocity, float ringSeconds) noexcept {
+    rings_ = ringSeconds > 0.0f;
+    tail_.start(rings_ && active_ ? last_ : 0.0f);
     if (pitchHz <= 20.0f) pitchHz = 20.0f;
     pitchHz_     = pitchHz;
     pitchEnv_    = 1.0f;
@@ -232,9 +284,13 @@ void Sub808::trigger(float pitchHz, float subWeight, float drive, float pitchEnv
     drive_       = std::clamp(drive,          0.0f, 1.0f);
     subWeight_   = std::clamp(subWeight,      0.0f, 1.0f);
     amp_         = std::clamp(velocity, 0.0f, 1.0f);
-    ampDecay_    = 0.9994f;
+    ampDecay_    = rings_ ? decayPerSample(static_cast<double>(ringSeconds), sampleRate_) : 0.9994f;
     phase_       = 0.0f;
     active_      = true;
+}
+
+void Sub808::release() noexcept {
+    if (rings_) ampDecay_ = std::min(ampDecay_, decayPerSample(static_cast<double>(kReleaseSeconds), sampleRate_));
 }
 
 float Sub808::process() noexcept {
@@ -252,6 +308,8 @@ float Sub808::process() noexcept {
     s *= amp_;
     amp_       *= ampDecay_;
     pitchEnv_  *= 0.9995f;
+    if (tail_.active()) s += tail_.next();
+    last_ = s;
     if (amp_ < 1e-5f) active_ = false;
     return s;
 }

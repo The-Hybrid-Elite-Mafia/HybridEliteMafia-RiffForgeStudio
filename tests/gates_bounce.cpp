@@ -38,6 +38,9 @@ void clearPattern(hem::ui::EngineGlue& glue) {
             st.on = false;
 }
 
+// The longest ring-out a bounce allows with the factory's ring lengths.
+const double kFactoryTail = 1.5 * static_cast<double>(hem::dsp::ringSecondsOf(hem::dsp::kFactoryRing));
+
 // A clip of `seconds` that is a quiet 220 Hz tone, audible to its last sample.
 void addToneClip(hem::ui::EngineGlue& glue, double seconds, std::int64_t start = 0) {
     const auto frames = static_cast<std::int64_t>(seconds * kSr + 0.5);
@@ -140,7 +143,7 @@ void gate_Bounce_ThreeMinuteSong() {
     const auto w  = hem::project::renderSong(glue, bus);
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     const double len  = static_cast<double>(w.numFrames()) / kSr;
-    check(len >= 180.0 && len <= 180.0 + hem::project::kMaxTailSeconds &&
+    check(len >= 180.0 && len <= 180.0 + kFactoryTail &&
           peakIn(w, 179.0, 180.0) > 0.05f,
           "Bounce: a 3-minute song with the beat playing renders to the end (plus ring-out)",
           std::to_string(len) + " s in " + std::to_string(took) + " s");
@@ -155,13 +158,15 @@ void gate_Bounce_RingOut() {
     glue.sync(bus);
     const auto w = hem::project::renderSong(glue, bus);
     const double len = static_cast<double>(w.numFrames()) / kSr;
-    check(len > 4.1 && len < 4.0 + hem::project::kMaxTailSeconds,
+    check(len > 4.1 && len < 4.0 + kFactoryTail,
           "Ring-out: an 808 hit on the last step decays naturally past the song end, not cut at 4.0 s",
           std::to_string(len) + " s");
     check(peakIn(w, 4.0, 4.1) > 0.001f && peakIn(w, len - 0.01, len) < 1.0e-4f,
           "Ring-out: sound continues after the song end and the file ends once it has died away");
 
     // ...and no new hit starts at the song end (step 1 of the next loop).
+    // A short 808, so that the hit on step 1 is long gone by then.
+    bus.set(ParamId::Phys_SubLength, 0.0f);
     hem::ui::EngineGlue g2(kSr);
     clearPattern(g2);
     g2.editBeatPattern()->row(hem::midi::DrumLane::Deep808Sub).steps[0].on = true;
@@ -186,8 +191,10 @@ void gate_Fiddle_ChopReleases() {
           "silent after " + std::to_string(1000.0 * n / kSr) + " ms");
 
     // The default country-trap pattern ends cleanly, nowhere near the
-    // 4 s ring-out limit.
+    // ring-out limit, once its strings and 808 are short.
     hem::ui::ParamBus bus;
+    bus.set(ParamId::Phys_StringRing, 0.0f);
+    bus.set(ParamId::Phys_SubLength, 0.0f);
     hem::ui::EngineGlue glue(kSr);
     glue.sync(bus);
     const auto w = hem::project::renderSong(glue, bus);

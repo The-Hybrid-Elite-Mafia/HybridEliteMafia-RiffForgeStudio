@@ -63,6 +63,11 @@ enum class ParamId : int {
     SessionGrid = 9,
     Session_SelectedTrack = 10,   // which track (row) the Tab 1 inspector shows
     SessionSnap = 11,             // clip edits land on the grid
+    // Marks a song carries, no control on the faceplate: it was first saved
+    // before 0.1.4 and keeps the sound it had then.
+    Song_OldStrings = 12,         // ends when STRING RING is turned
+    Song_Old808     = 13,         // ends when 808 LENGTH is turned
+    Song_OldPanLaw  = 14,         // tracks panned to the centre play 3 dB down
 
     // Project file actions
     FileNew  = 20,
@@ -71,6 +76,12 @@ enum class ParamId : int {
     FileImportStems = 23,
     FileBounceMaster = 24,
     FileExportStems  = 25,
+
+    // Editing, on the bottom rail (UNDO and REDO on every page)
+    Edit_Undo   = 30,
+    Edit_Redo   = 31,
+    Edit_Split  = 32,
+    Edit_Delete = 33,
 
     // ---- Tab 1 Arrange / Riff Lab ----
     RiffRepair_TransientSensitivity = 100,
@@ -135,6 +146,8 @@ enum class ParamId : int {
     Phys_GlideTime                  = 339,
     Phys_WoodDamping                = 340,
     Phys_Mode                       = 341,   // 0 plucked, 1 bowed, 2 808
+    Phys_StringRing                 = 342,   // how long a plucked string rings
+    Phys_SubLength                  = 343,   // how long a held 808 rings
     Keyboard_OctaveMinus            = 350,
     Keyboard_OctavePlus             = 351,
     Keyboard_Pitch                  = 352,

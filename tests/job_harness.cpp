@@ -45,8 +45,10 @@
 #include "job_kit.hpp"
 #include "FakeAceServer.hpp"
 #include "midi/PatternForge.hpp"
+#include "daw/ClipEdit.hpp"
 #include "project/HemProject.hpp"
 #include "dsp/RiffRepair.hpp"
+#include "ui/FaceLayout.hpp"
 #include "ui/PianoRollView.hpp"
 
 #include <chrono>
@@ -75,8 +77,8 @@ namespace {
 // Then the master volume got a second and third home on the plates that
 // print one (Mixer big circle, ACE FULL MIXDOWN slider): +2 placements,
 // same parameter (its job already covers it).
-constexpr std::size_t kExpectedPlacements = 532;
-constexpr std::size_t kExpectedParams     = 374;
+constexpr std::size_t kExpectedPlacements = 546;
+constexpr std::size_t kExpectedParams     = 380;
 
 // Fixed thresholds (written before the first run; never loosened).
 constexpr double kSameDb        = -100.0;   // two renders this close = the same sound
@@ -722,6 +724,7 @@ Family famFile(const Ctl& c) {
         auto build = [](Rig& r) {
             r.addTrack("tone330", monoSource(sine(330.0, 0.1, 1.0)));
             r.glue->setPianoRoll(threeRollNotes());
+            setp(r, ParamId::Phys_StringRing, 0.0f);   // short roll notes: the track can be heard between them
             setp(r, ParamId::SessionBpm, 97.0f);
             setp(r, mixer(0, hem::ui::MixerField::Fader), 0.5f);
             setp(r, hem::ui::beatStepParam(1, 3), 1.0f);
@@ -1082,6 +1085,61 @@ Family famRiff(const Ctl& c) {
     return f;
 }
 
+// --- The bottom rail: UNDO REDO SPLIT DELETE ----------------------------------------
+// Track 1 holds two clips of a 330 Hz tone, 0-1 s and 2-3 s; the first is
+// picked with the mouse and then trimmed to end at 0.5 s.
+Family famEdit(const Ctl& c) {
+    Family f;
+    const std::string n = c.name;
+    f.probe.opts.play = false;
+    f.probe.fixture = "track 1: a tone at 0-1 s and one at 2-3 s; the first is picked" +
+                      std::string(n == "Edit.Undo" ? ", its end trimmed to 0.5 s" : n == "Edit.Redo" ? ", its end trimmed to 0.5 s and that undone" :
+                                  n == "Edit.Split" ? ", the playhead is at 0.5 s" : "") + "; PLAY after the press";
+    f.probe.setup = [n](Rig& r) {
+        const int t = r.addTrack("tone", monoSource(sine(330.0, 0.1, 1.0)));
+        hem::ClipPlacement pl; pl.timelineStartSamples = 2 * std::int64_t(kSr); pl.lengthSamples = std::int64_t(kSr);
+        r.glue->timeline().addClipToTrack(t, monoSource(sine(330.0, 0.1, 1.0)), pl, "late");
+        r.sync();
+        const auto& lanes = hem::ui::layout::kArrLanes;
+        r.glue->arrange().press(*r.glue, r.bus, {}, lanes.x + 14.0, lanes.y + 24.0);
+        r.glue->arrange().release(*r.glue, r.bus);
+        auto& h = r.glue->history();
+        h.capture(*r.glue, r.bus);
+        if (n == "Edit.Undo" || n == "Edit.Redo") {
+            hem::trimClipEnd(r.glue->timeline(), r.glue->arrange().selectedClip(), std::int64_t(kSr) / 2);
+            h.capture(*r.glue, r.bus);
+        }
+        if (n == "Edit.Redo") h.undo(*r.glue, r.bus);
+        if (n == "Edit.Split") r.glue->transport().setPositionSamples(std::int64_t(kSr) / 2);
+    };
+    f.probe.afterAct = [](Rig& r) {
+        std::string s;
+        for (const auto& k : r.glue->timeline().track(0).clips()) {
+            const auto& p = k.clip.placement();
+            s += (s.empty() ? "" : ", ") + f2(double(p.timelineStartSamples) / kSr) + "+" + f2(double(p.lengthSamples) / kSr) + " from " + f2(double(p.sourceOffsetSamples) / kSr);
+        }
+        r.lastStatus = s + " / " + r.lastStatus;
+        r.glue->transport().setPositionSamples(0);
+        r.bus.fire(ParamId::TransportPlay);
+    };
+    f.probe.seconds = 3.2;
+    f.verify = [n](Sweep& s) {
+        Req q;
+        auto& p = s.pressed(); auto& z = s.notPressed();
+        const std::string whole = "0.00+1.00 from 0.00, 2.00+1.00 from 0.00", trimmed = "0.00+0.50 from 0.00, 2.00+1.00 from 0.00";
+        const std::string want = n == "Edit.Undo" ? whole : n == "Edit.Redo" ? trimmed : n == "Edit.Split" ? "0.00+0.50 from 0.00, 0.50+0.50 from 0.50, 2.00+1.00 from 0.00" : "2.00+1.00 from 0.00";
+        const std::string before = n == "Edit.Undo" ? trimmed : whole;
+        q(p.str["status"].starts_with(want + " /"), "clips are " + p.str["status"]);
+        q(z.str["status"].starts_with(before + " /"), "untouched without the press: " + z.str["status"]);
+        // What is heard: 0.1-0.4 s, 0.6-0.9 s, 2.2-2.8 s.
+        const auto on = [](const Obs& o, double a, double b) { return toDb(rmsRange(o.a.mono(), a, b)) > -40.0; };
+        q(on(p, 0.1, 0.4) == (n != "Edit.Delete") && on(p, 0.6, 0.9) == (n == "Edit.Undo" || n == "Edit.Split") && on(p, 2.2, 2.8), "and that is what plays");
+        return q.out(n == "Edit.Undo" ? "UNDO: takes back the last edit" : n == "Edit.Redo" ? "REDO: makes the undone edit again"
+                     : n == "Edit.Split" ? "SPLIT: cuts the picked clip in two at the playhead" : "DELETE: removes the picked clip and no other");
+    };
+    return f;
+}
+
 // --- Mixer / master / inspector ---------------------------------------------------
 double ampAt(const std::vector<float>& x, double f) { return toneAmpRange(x, 0.3, 0.9, f); }
 
@@ -1126,7 +1184,7 @@ Family famMixer(const Ctl& c) {
             const double l0 = toneAmpRange(ref.a.l, 0.3, 0.9, 440), r0 = toneAmpRange(ref.a.r, 0.3, 0.9, 440);
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
                 const double v = s.pos[i].v, ang = (v + 1.0) * kPi / 4.0;
-                const double wl = std::cos(ang) / std::cos(kPi / 4), wr = std::sin(ang) / std::sin(kPi / 4);
+                const double wl = std::min(1.0, std::cos(ang) / std::cos(kPi / 4)), wr = std::min(1.0, std::sin(ang) / std::sin(kPi / 4));
                 const double gl = toneAmpRange(s.obs[i].a.l, 0.3, 0.9, 440) / l0, gr = toneAmpRange(s.obs[i].a.r, 0.3, 0.9, 440) / r0;
                 auto chk = [&](double got, double want, const char* side) {
                     if (want < 1e-3) q(toDb(got) < -60.0, std::string("at ") + f2(v) + " " + side + " silent");
@@ -1134,7 +1192,7 @@ Family famMixer(const Ctl& c) {
                 };
                 chk(gl, wl, "L"); chk(gr, wr, "R");
             }
-            return q.out("PAN: constant-power law, L = cos((p+1)pi/4), R = sin((p+1)pi/4) vs centre (+-0.3 dB)");
+            return q.out("PAN: the side turned to stays at the file's level, the other falls as sqrt(2)*cos or sin of (p+1)pi/4 (+-0.3 dB)");
         };
     } else if (n == "Master.StereoWidth") {
         f.probe.fixture = "stereo track: L = 440 Hz x0.03, R = 440 Hz x0.01 (side/mid = 0.5)";
@@ -1644,7 +1702,7 @@ Family famForge(const Ctl& c) {
 }
 
 // --- Physical models + keyboard --------------------------------------------------
-void physSetup(Rig& r, int mode, float drive = 1.0f) {
+void physSetup(Rig& r, int mode, float drive = 0.0f) {
     setp(r, ParamId::Phys_Mode, float(mode));
     setp(r, ParamId::Phys_HarmonicDrive, drive);
     r.sync();
@@ -1666,7 +1724,7 @@ Family famPhys(const Ctl& c) {
     const std::string& n = c.name;
     const double kOn = 0.05;
     if (n == "Phys.StringTension") {
-        f.probe.fixture = "plucked string, long ring (harmonic drive 1); key A3 at 0.05 s";
+        f.probe.fixture = "plucked string, factory ring; key A3 at 0.05 s";
         f.probe.setup = [](Rig& r) { physSetup(r, 0); };
         f.probe.seconds = 0.4; f.probe.events = keyEvents({{57, kOn, 0.35}});
         f.verify = [](Sweep& s) {
@@ -1711,7 +1769,7 @@ Family famPhys(const Ctl& c) {
             Req q;
             for (std::size_t i = 0; i < s.pos.size(); ++i) {
                 const double v = s.pos[i].v;
-                const double res = body ? v : 0.5, wood = body ? 0.5 : v;
+                const double res = body ? v : 0.5, wood = body ? 0.0 : v;
                 Probe flat = s.pr;
                 flat.setup = [wood](Rig& r) { physSetup(r, 0); setp(r, ParamId::Phys_WoodDamping, float(wood)); setp(r, ParamId::Phys_BodyResonance, 0.0f); r.sync(); };
                 // The control's own render is s.obs[i]; the flat reference shares every other setting.
@@ -1747,19 +1805,51 @@ Family famPhys(const Ctl& c) {
             for (std::size_t k = 1; k < lv.size(); ++k) q(lv[k].second > lv[k - 1].second * 1.05, "more sub from " + f2(lv[k - 1].first) + " to " + f2(lv[k].first));
             return q.out("808 SUB WEIGHT: the 808's level rises with the knob (a level control, marked loudness)");
         };
+    } else if (n == "Phys.StringRing" || n == "Phys.SubLength") {
+        const bool str = n == "Phys.StringRing";
+        f.probe.fixture = str ? "plucked string; key A2 (110 Hz) held from 0.05 s" : "808 mode; key A2 (110 Hz) held from 0.05 s";
+        f.probe.setup = [str](Rig& r) { physSetup(r, str ? 0 : 2); };
+        f.probe.seconds = 1.6; f.probe.events = keyEvents({{45, kOn, 1.55}});
+        f.verify = [str](Sweep& s) {
+            Req q;
+            for (std::size_t i = 0; i < s.pos.size(); ++i) {
+                const double v = s.pos[i].v, ring = 0.25 * std::pow(48.0, v);
+                const auto m = s.obs[i].a.mono();
+                // Two equal windows, as far apart as the note is loud enough to measure.
+                const double gap = std::clamp(0.6 * ring, 0.1, 1.2);
+                const double lost = toDb(harmAmp(m, 0.08, 0.18, 110.0, 1) / std::max(1e-12, harmAmp(m, 0.08 + gap, 0.18 + gap, 110.0, 1)));
+                const double got = 60.0 * gap / std::max(lost, 1e-6);
+                q(std::fabs(got / ring - 1.0) < 0.12, "at " + f2(v) + ": falls 60 dB in " + f2(got) + " s (want " + f2(ring) + ")");
+            }
+            return q.out(str ? "STRING RING: a held string falls 60 dB in 0.25 x 48^knob seconds, 0.25 to 12 (+-12 %)"
+                             : "808 LENGTH: a held 808 falls 60 dB in 0.25 x 48^knob seconds, 0.25 to 12 (+-12 %)");
+        };
     } else if (n == "Phys.HarmonicDrive" || n == "Phys.SubSaturation") {
         const bool drive = n == "Phys.HarmonicDrive";
         f.probe.fixture = std::string("808 mode, pitch envelope 0") + (drive ? "" : ", harmonic drive 0") + "; key A2 at 0.05 s";
         f.probe.setup = [drive](Rig& r) { physSetup(r, 2, drive ? 0.3f : 0.0f); setp(r, ParamId::Phys_PitchEnvelope, 0.0f); r.sync(); };
         f.probe.seconds = 0.2; f.probe.events = keyEvents({{45, kOn, 0.18}});
-        f.verify = [](Sweep& s) {
+        f.verify = [drive](Sweep& s) {
             Req q;
             std::vector<std::pair<double, double>> d;
             for (std::size_t i = 0; i < s.pos.size(); ++i) d.push_back({s.pos[i].v, thdOdd(s.obs[i].a.mono(), 0.055, 0.105, 110.0)});
             std::sort(d.begin(), d.end());
             for (std::size_t k = 1; k < d.size(); ++k) q(d[k].second >= d[k - 1].second - 0.5, "distortion " + f1(d[k].second) + " dB at " + f2(d[k].first) + " (never less as it rises)");
             q(d.back().second - d.front().second >= 6.0, "max adds >= 6 dB of harmonics (" + f1(d.back().second - d.front().second) + ")");
-            return q.out("DRIVE / SATURATION: odd-harmonic distortion of the 808 rises with the knob");
+            if (drive) {   // the string too: new harmonics, and not one bit of extra ring
+                const auto string = [&](float k) {
+                    Probe p = s.pr;
+                    p.setup = [k](Rig& r) { physSetup(r, 0, k); };
+                    p.seconds = 1.6; p.events = keyEvents({{45, 0.05, 1.55}});
+                    return render(s.c, p, {Pos::How::None, "", 0, nullptr});
+                };
+                const Obs clean = string(0.0f), half = string(0.5f), full = string(1.0f);
+                const double h = gainFit(half.a, clean.a).residualDb, w = gainFit(full.a, clean.a).residualDb;
+                q(h > -45.0 && w > h + 6.0, "string: new harmonics " + f1(h) + " dB at 0.50, " + f1(w) + " dB at 1.00");
+                const auto fall = [](const Obs& o) { return toDb(rmsRange(o.a.mono(), 0.7, 0.8) / rmsRange(o.a.mono(), 1.4, 1.5)); };
+                q(std::fabs(fall(full) - fall(clean)) < 0.5, "string: rings as long with full drive as with none (" + f1(fall(full)) + " and " + f1(fall(clean)) + " dB lost in 0.7 s)");
+            }
+            return q.out("DRIVE / SATURATION: odd-harmonic distortion rises with the knob");
         };
     } else if (n == "Phys.FretBuzz") {
         f.probe.fixture = "plucked string, long ring; key A3 at 0.05 s";
@@ -1788,8 +1878,8 @@ Family famPhys(const Ctl& c) {
                 const double t0 = soundStart(m, 0.02, 0.2, 0.02);   // the note's first sample
                 // What a pitch reading over a window should give: the period
                 // averaged over the window, weighted by the note's energy
-                // (the 808 itself fades with exp(-t / 35 ms)).
-                const double tauAmp = -1.0 / std::log(0.9994);
+                // (the 808 itself falls 60 dB in the 4 s of the factory LENGTH).
+                const double tauAmp = 4.0 * kSr / std::log(1000.0);
                 auto envMean = [tau, tauAmp, e](double a, double b) {
                     double num = 0, den = 0; const int na = int(a * kSr), nb = int(b * kSr);
                     for (int j = na; j < nb; ++j) {
@@ -1872,7 +1962,8 @@ Family famPhys(const Ctl& c) {
                 const auto m = s.obs[i].a.mono();
                 if (mode == 0) {
                     q(std::fabs(cents(pitchRange(m, 0.052, 0.092, 60, 1000), 220.0)) < 10.0, "plucked: 220 Hz");
-                    q(toDb(rmsRange(m, 0.6, 0.7) / rmsRange(m, 0.06, 0.1)) < -20.0, "plucked: rings away while held");
+                    const double fell = toDb(rmsRange(m, 1.3, 1.4) / rmsRange(m, 0.06, 0.1));
+                    q(fell < -15.0 && fell > -40.0, "plucked: rings, and dies away while held (" + f1(fell) + " dB after 1.3 s)");
                 } else if (mode == 1) {
                     q(std::fabs(cents(pitchRange(m, 0.5, 0.8, 60, 1000), 220.0)) < 15.0, "bowed: 220 Hz");
                     q(std::fabs(toDb(rmsRange(m, 1.0, 1.4) / rmsRange(m, 0.3, 0.7))) < 6.0, "bowed: sustains while held");
@@ -2218,9 +2309,10 @@ Family famBeat(const Ctl& c) {
                 const double d = double(first - lat) / kSr, want = r * 0.0625;
                 ev.push_back({"roll " + f2(r), want, d});
                 q(std::fabs(d - want) < 0.0005, "at " + f2(r) + ": repeat at " + f2(d * 1000) + " ms (want " + f2(want * 1000) + ")");
-                // After the repeat the 808 restarts at 0.6 x the level: compare with a fresh hit.
+                // After the repeat the 808 restarts at 0.6 x the level: compare with a
+                // fresh hit, from 5 ms on (the cut first hit glides out in 2 ms).
                 double xy = 0, yy = 0;
-                for (std::size_t k = 0; k < sec(0.03) && first + k < m.size(); ++k) { xy += double(m[first + k]) * double(zm[lat + k]); yy += double(zm[lat + k]) * double(zm[lat + k]); }
+                for (std::size_t k = sec(0.005); k < sec(0.035) && first + k < m.size(); ++k) { xy += double(m[first + k]) * double(zm[lat + k]); yy += double(zm[lat + k]) * double(zm[lat + k]); }
                 const double g = yy > 0 ? xy / yy : 0;
                 q(std::fabs(toDb(g) - toDb(0.6)) < 0.3, "at " + f2(r) + ": repeat " + f2(toDb(g)) + " dB (want -4.44)");
             }
@@ -2346,7 +2438,7 @@ std::vector<hem::midi::Note> notesAt(std::vector<std::tuple<int, int, int, int>>
     return o;
 }
 void rollSetup(Rig& r, std::vector<hem::midi::Note> notes) {
-    setp(r, ParamId::Phys_HarmonicDrive, 0.6f);
+    setp(r, ParamId::Phys_StringRing, 0.0f);   // short notes, so each one can be told from the last
     r.glue->setPianoRoll(std::move(notes));
     r.sync();
 }
@@ -2766,6 +2858,7 @@ Family familyFor(const Ctl& c) {
     auto starts = [&](const char* p) { return n.rfind(p, 0) == 0; };
     if (starts("Transport.")) return famTransport(c);
     if (starts("File.")) return famFile(c);
+    if (starts("Edit.")) return famEdit(c);
     if (starts("Riff.")) return famRiff(c);
     if (starts("Track.Vst3Slot")) return famVst(c);
     if (n == "Ace.LaunchFromTrack" || starts("Ace.")) return famAce(c);

@@ -203,4 +203,17 @@ std::string ArrangeEditor::remove(EngineGlue& glue, ParamBus& bus) {
     return "[EDIT] Deleted track '" + name + "'. Ctrl+Z brings it back, plugins and knobs too.";
 }
 
+std::string ArrangeEditor::buttons(EngineGlue& glue, ParamBus& bus) {
+    std::string st;
+    if (bus.consume(ParamId::Edit_Undo)) st = glue.history().undo(glue, bus);
+    if (bus.consume(ParamId::Edit_Redo)) st = glue.history().redo(glue, bus);
+    if (bus.consume(ParamId::Edit_Split)) {
+        // The mouse is on the button, so the cut goes to the playhead.
+        st = hem::findClip(glue.timeline(), clip_) ? split(glue, bus, FaceState{}, -1.0, -1.0)
+                                                   : "[EDIT] Split: click a clip first. It is cut at the playhead.";
+    }
+    if (bus.consume(ParamId::Edit_Delete)) st = remove(glue, bus);
+    return st;
+}
+
 } // namespace hem::ui

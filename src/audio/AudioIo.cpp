@@ -228,6 +228,7 @@ int AudioIo::buildTrackMix(const hem::TimelineSnapshot& snap) noexcept {
     for (int i = 0; i < n && i < hem::ui::kMixerChannels && !anySolo; ++i)
         anySolo = glue_.strip(i).solo;
     anySolo_ = anySolo;
+    const bool oldPan = glue_.oldPanLaw();
 
     for (int i = 0; i < n; ++i) {
         const auto& now = trackOn(snap, static_cast<std::size_t>(i));
@@ -239,7 +240,9 @@ int AudioIo::buildTrackMix(const hem::TimelineSnapshot& snap) noexcept {
         const bool silent = tr.mute || st.mute || (anySolo && !soloed);
         const float g = silent ? 0.0f : tr.gain * st.gain * (st.phase ? -1.0f : 1.0f);
         float l = 0.0f, r = 0.0f;
-        hem::panGains(std::clamp(tr.pan + st.pan, -1.0f, 1.0f), g, l, r);
+        const float pan = std::clamp(tr.pan + st.pan, -1.0f, 1.0f);
+        if (oldPan) hem::panGains(pan, g, l, r);
+        else        hem::trackPanGains(pan, g, l, r);
 
         const auto k = static_cast<std::size_t>(i);
         hem::TrackMix& m = trackMix_[k];
@@ -627,7 +630,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
         switch (l) {
             case 0:  // 01 DEEP 808 SUB
                 glue_.sub808().trigger(55.0f * f, snap.physSubWeight, snap.physHarmDrive,
-                                       forge.pitchEnvelope, v);
+                                       forge.pitchEnvelope, v, forge.subRing);
                 break;
             case 1:  // 02 TRAP HI-HATS: tight closed hat
                 glue_.hiHat().trigger(v, 0.045f, f);   // row pitch tunes the metal
@@ -635,7 +638,8 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
             case 2:  // 03 BANJO ROLL
                 glue_.karplus().pluck(220.0f * f, snap.physHarmDrive, forge.pickPosition,
                                       laneTension, v,
-                                      forge.exciterType, forge.fretBuzz);
+                                      forge.exciterType, forge.fretBuzz,
+                                      forge.stringRing, snap.physHarmDrive);
                 break;
             case 3:  // 04 SLIDE GTR PERC: a short muted D3 slap, bright pick
                 glue_.slidePerc().pluck(146.83f * f, 0.85f, 0.18f,

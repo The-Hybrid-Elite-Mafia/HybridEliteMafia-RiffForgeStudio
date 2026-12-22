@@ -525,7 +525,6 @@ struct MixRig {
 };
 
 void gate_Mixer_StripsShapeTheirOwnTrack() {
-    const float c = static_cast<float>(std::cos(3.14159265358979 / 4.0));   // centre pan law
     MixRig rig;
     rig.addDc(0.2f);
     rig.addDc(0.1f);
@@ -534,41 +533,41 @@ void gate_Mixer_StripsShapeTheirOwnTrack() {
     const auto near = [](float a, float b) { return std::fabs(a - b) < 1e-5f; };
 
     auto [l0, r0] = at(rig.render(1024));
-    check(near(l0, 0.3f * c) && near(r0, 0.3f * c),
+    check(near(l0, 0.3f) && near(r0, 0.3f),
           "Mixer: default strips are unity (fader at 0.75 = 0 dB)", fmt(l0));
 
     rig.bus.set(mixerParam(0, MixerField::Fader), 0.375f);              // -12 dB on track 1 only
     auto [l1, r1] = at(rig.render(1024));
-    check(near(l1, (0.2f * 0.25f + 0.1f) * c),
+    check(near(l1, 0.2f * 0.25f + 0.1f),
           "Mixer: channel 1 fader at half way turns only track 1 down by 12 dB", fmt(l1));
 
     rig.bus.set(mixerParam(0, MixerField::Fader), 0.75f);
     rig.bus.set(mixerParam(1, MixerField::Gain), 6.0f);                  // +6 dB trim on track 2
     auto [l2, r2] = at(rig.render(1024));
-    check(near(l2, (0.2f + 0.1f * hem::dbToLinear(6.0f)) * c),
+    check(near(l2, 0.2f + 0.1f * hem::dbToLinear(6.0f)),
           "Mixer: channel 2 gain trim (+6 dB) raises only track 2", fmt(l2));
     rig.bus.set(mixerParam(1, MixerField::Gain), 0.0f);
 
     rig.bus.set(mixerParam(0, MixerField::Pan), 1.0f);                    // track 1 hard right
     auto [l3, r3] = at(rig.render(1024));
-    check(near(l3, 0.1f * c) && near(r3, 0.2f + 0.1f * c),
+    check(near(l3, 0.1f) && near(r3, 0.2f + 0.1f),
           "Mixer: channel 1 pan hard right moves track 1 fully to the right",
           "L=" + fmt(l3) + " R=" + fmt(r3));
     rig.bus.set(mixerParam(0, MixerField::Pan), 0.0f);
 
     rig.bus.set(mixerParam(0, MixerField::Phase), 1.0f);
     auto [l4, r4] = at(rig.render(1024));
-    check(near(l4, (-0.2f + 0.1f) * c), "Mixer: channel 1 phase flips only track 1", fmt(l4));
+    check(near(l4, -0.2f + 0.1f), "Mixer: channel 1 phase flips only track 1", fmt(l4));
     rig.bus.set(mixerParam(0, MixerField::Phase), 0.0f);
 
     rig.bus.set(mixerParam(1, MixerField::Mute), 1.0f);
     auto [l5, r5] = at(rig.render(1024));
-    check(near(l5, 0.2f * c), "Mixer: channel 2 mute silences only track 2", fmt(l5));
+    check(near(l5, 0.2f), "Mixer: channel 2 mute silences only track 2", fmt(l5));
     rig.bus.set(mixerParam(1, MixerField::Mute), 0.0f);
 
     rig.bus.set(mixerParam(1, MixerField::Solo), 1.0f);
     auto [l6, r6] = at(rig.render(1024));
-    check(near(l6, 0.1f * c), "Mixer: channel 2 solo leaves only track 2", fmt(l6));
+    check(near(l6, 0.1f), "Mixer: channel 2 solo leaves only track 2", fmt(l6));
     rig.bus.set(mixerParam(1, MixerField::Solo), 0.0f);
     rig.render(1024);
 
@@ -589,7 +588,7 @@ void gate_Mixer_StripsShapeTheirOwnTrack() {
         prev = after[i];
     }
     const auto lat = static_cast<std::size_t>(rig.io.latencyFrames());
-    check(worst < 0.2f * c / 400.0f && near(after[2 * lat], 0.1f * c) && near(after[after.size() - 2], 0.1f * c),
+    check(worst < 0.2f / 400.0f && near(after[2 * lat], 0.1f) && near(after[after.size() - 2], 0.1f),
           "Mixer: mute fades out over one block with no step (no click)",
           "largest step=" + std::to_string(worst));
 

@@ -163,7 +163,7 @@ jobs:
           Get-ChildItem click-app | ForEach-Object { "  $($_.Name)" }
       - name: real_clicks
         if: always()
-        timeout-minutes: 12
+        timeout-minutes: 20
         shell: pwsh
         run: .\build\real_clicks.exe --app .\click-app\HybridEliteMafia_RiffForgeStudio.exe --out real-clicks-out
       - name: Upload real click pictures

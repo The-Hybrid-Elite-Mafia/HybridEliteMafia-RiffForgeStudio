@@ -184,6 +184,13 @@ void EngineGlue::pullParams(const ParamBus& bus) noexcept {
     physWoodDamp_.store(bus.get(ParamId::Phys_WoodDamping), std::memory_order_relaxed);
     physMode_.store(static_cast<int>(std::lround(bus.get(ParamId::Phys_Mode))),
                     std::memory_order_relaxed);
+    physStringRing_.store(bus.get(ParamId::Song_OldStrings) >= 0.5f
+                              ? 0.0f : hem::dsp::ringSecondsOf(bus.get(ParamId::Phys_StringRing)),
+                          std::memory_order_relaxed);
+    physSubRing_.store(bus.get(ParamId::Song_Old808) >= 0.5f
+                           ? 0.0f : hem::dsp::ringSecondsOf(bus.get(ParamId::Phys_SubLength)),
+                       std::memory_order_relaxed);
+    oldPan_.store(bus.get(ParamId::Song_OldPanLaw) >= 0.5f, std::memory_order_relaxed);
     kbBend_.store(std::clamp(bus.get(ParamId::Keyboard_Pitch), -1.0f, 1.0f),
                   std::memory_order_relaxed);
     kbMod_.store(std::clamp(bus.get(ParamId::Keyboard_Modulation), 0.0f, 1.0f),
@@ -206,6 +213,8 @@ hem::dsp::ForgeParams EngineGlue::forgeParams() const noexcept {
     p.mode          = std::clamp(physMode_.load(std::memory_order_relaxed), 0, 2);
     p.pitchBend     = kbBend_.load(std::memory_order_relaxed);
     p.modWheel      = kbMod_.load(std::memory_order_relaxed);
+    p.stringRing    = physStringRing_.load(std::memory_order_relaxed);
+    p.subRing       = physSubRing_.load(std::memory_order_relaxed);
     return p;
 }
 
@@ -473,6 +482,9 @@ void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     physBodyRes_.store(p.physBodyRes, std::memory_order_relaxed);
     physSubWeight_.store(p.physSubWeight, std::memory_order_relaxed);
     physHarmDrive_.store(p.physHarmDrive, std::memory_order_relaxed);
+    physStringRing_.store(other.physStringRing_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    physSubRing_.store(other.physSubRing_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    oldPan_.store(other.oldPan_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physPick_.store(other.physPick_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physPitchEnv_.store(other.physPitchEnv_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     physExciter_.store(other.physExciter_.load(std::memory_order_relaxed), std::memory_order_relaxed);
@@ -670,6 +682,20 @@ void EngineGlue::sync(ParamBus& bus) {
         transport_.setLoopRegion(0, end);
     }
 
+    // A song from before 0.1.4 opens with its old strings and 808, which have
+    // no length to set. Turning STRING RING or 808 LENGTH brings in the new one.
+    struct Old { ParamId mark, knob; const char* said; };
+    static constexpr Old kOld[] = {
+        {ParamId::Song_OldStrings, ParamId::Phys_StringRing,
+         "[FORGE] This older song now plays the new strings. Open it again to go back."},
+        {ParamId::Song_Old808, ParamId::Phys_SubLength,
+         "[FORGE] This older song now plays the new 808. Open it again to go back."},
+    };
+    for (const auto& o : kOld)
+        if (bus.get(o.mark) >= 0.5f && bus.get(o.knob) != paramSpec(o.knob).def) {
+            bus.set(o.mark, 0.0f);
+            status_ = o.said;
+        }
     pullParams(bus);
 
     // The ten style-tag chips, each paired with the tag text it emits.

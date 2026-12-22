@@ -118,7 +118,18 @@ struct TrackMix {
     float l1 = 0.0f, r1 = 0.0f;
 };
 
-// Equal-power pan law used for every track: pan -1 (L) .. +1 (R).
+// Pan of a track: -1 (L) .. +1 (R). In the centre both sides play the file at
+// its own level; the side turned to stays there while the other fades out.
+inline void trackPanGains(float pan, float gain, float& l, float& r) noexcept {
+    const float p     = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
+    const float away  = p < 0.0f ? -p : p;
+    const float other = 1.41421356f * std::sin((1.0f - away) * 0.25f * 3.14159265358979f);
+    l = p > 0.0f ? other * gain : gain;
+    r = p < 0.0f ? other * gain : gain;
+}
+
+// Equal-power pan law, 3 dB down per side in the centre: the beat bus (which
+// makes those 3 dB up) and the tracks of songs saved before 0.1.4.
 inline void panGains(float pan, float gain, float& l, float& r) noexcept {
     const float p   = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
     const float ang = (p + 1.0f) * 0.25f * 3.14159265358979f;

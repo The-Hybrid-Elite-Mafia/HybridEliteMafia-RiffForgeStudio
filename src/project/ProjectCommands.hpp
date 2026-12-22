@@ -48,8 +48,8 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                            const std::string& projectDir);
 
 // Consumes the top-strip file-op triggers (FileNew / FileSave / FileOpen /
-// FileImportStems / FileBounceMaster) from the ParamBus and performs
-// them against the live EngineGlue. Returns a short human-readable
+// FileImportStems / FileBounceMaster) and the bottom rail's edit triggers
+// (UNDO, REDO, SPLIT, DELETE) from the ParamBus and performs them against the live EngineGlue. Returns a short human-readable
 // status line describing the last command that fired this tick, or an
 // empty string if nothing fired.
 //

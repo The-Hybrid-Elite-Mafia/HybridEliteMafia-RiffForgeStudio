@@ -4,6 +4,8 @@
 
 #include "TestKit.hpp"
 #include "SessionKit.hpp"
+#include "fixtures/OldVoices.hpp"
+#include "dsp/KeyboardSynth.hpp"
 #include "project/AudioFileRead.hpp"
 
 namespace hem::test {
@@ -18,7 +20,7 @@ using hem::ui::ControlDecl;
 #endif
 
 std::string sec(double v) { char b[32]; std::snprintf(b, sizeof b, "%.2f s", v); return b; }
-std::string db(double v)  { char b[32]; std::snprintf(b, sizeof b, "%.2f dB", v); return b; }
+std::string db(double v)  { char b[32]; std::snprintf(b, sizeof b, "%.2f dB", std::fabs(v) < 0.005 ? 0.0 : v); return b; }
 
 const ControlDecl* control(const char* name) {
     std::size_t n = 0;
@@ -55,25 +57,16 @@ struct Envelope {
     double fallPerSecond(double a, double b) const { return (dbAt(a) - dbAt(b)) / (b - a); }
 };
 
-// Loudness of one harmonic.
-double tone(const std::vector<float>& x, double from, double to, double hz) {
-    double re = 0.0, im = 0.0, w = 0.0;
-    const auto a = static_cast<std::size_t>(from * kSr), b = std::min(x.size(), static_cast<std::size_t>(to * kSr));
+// What is in `x` that turning `clean` up or down cannot give, in dB under `x`:
+// the harmonics that were added to it.
+double addedDb(const std::vector<float>& x, const std::vector<float>& clean, double from, double to) {
+    double xx = 0.0, xc = 0.0, cc = 0.0;
+    const auto a = static_cast<std::size_t>(from * kSr), b = std::min({x.size(), clean.size(), static_cast<std::size_t>(to * kSr)});
     for (std::size_t i = a; i < b; ++i) {
-        const double win = 0.5 - 0.5 * std::cos(2.0 * kPi * static_cast<double>(i - a) / static_cast<double>(b - a));
-        const double ph  = 2.0 * kPi * hz * static_cast<double>(i) / kSr;
-        re += win * static_cast<double>(x[i]) * std::cos(ph);
-        im += win * static_cast<double>(x[i]) * std::sin(ph);
-        w  += win;
+        const double p = static_cast<double>(x[i]), q = static_cast<double>(clean[i]);
+        xx += p * p; xc += p * q; cc += q * q;
     }
-    return 2.0 * std::sqrt(re * re + im * im) / w;
-}
-
-// How much harder harmonics 3, 5 and 7 stand out than the note itself, dB.
-double oddHarmonicsDb(const std::vector<float>& x, double from, double to, double hz) {
-    double e = 0.0;
-    for (int k : {3, 5, 7}) { const double h = tone(x, from, to, hz * k); e += h * h; }
-    return 20.0 * std::log10(std::max(std::sqrt(e), 1.0e-12) / std::max(tone(x, from, to, hz), 1.0e-12));
+    return 10.0 * std::log10(std::max(1.0 - xc * xc / std::max(xx * cc, 1.0e-30), 1.0e-12));
 }
 
 // The app with an instrument picked, everything else as it comes from the
@@ -117,9 +110,9 @@ void gate_808_HeldNoteRings() {
 }
 
 void gate_808_LengthKnob() {
-    const ControlDecl* c = control("Phys.Length");
+    const ControlDecl* c = control("Phys.SubLength");
     if (!c) {
-        check(false, "808: a LENGTH knob sets how long a held note rings", "there is no such knob");
+        check(false, "808: the 808 LENGTH knob sets how long a held note rings", "there is no such knob");
         return;
     }
     const auto spec = hem::ui::paramSpec(c->param);
@@ -131,7 +124,7 @@ void gate_808_LengthKnob() {
         t.push_back(e.fallTime(60.0));
     }
     check(t[0] < 0.6 && t[1] > 2.0 && t[2] > 2.0 * t[1],
-          "808: the LENGTH knob sets how long a held note rings",
+          "808: the 808 LENGTH knob sets how long a held note rings",
           "60 dB down after " + sec(t[0]) + " at the left stop, " + sec(t[1]) + " at the factory setting, " +
           sec(t[2]) + " at the right stop");
 }
@@ -184,7 +177,8 @@ void gate_String_RingsAtFactory() {
 void gate_String_DriveIsDrive() {
     // Harmonic Drive at 0, factory and full: the note dies away at the same
     // speed every time, and more drive means more harmonics.
-    std::vector<double> fall, odd, loud;
+    std::vector<double> fall, added, loud;
+    std::vector<float>  clean;
     std::string s;
     for (float d : {0.0f, 0.3f, 1.0f}) {
         Keys k(kString);
@@ -192,22 +186,23 @@ void gate_String_DriveIsDrive() {
         const auto x = k.play(45, 4.0, 4.0);   // A2
         const Envelope e(x);
         fall.push_back(e.fallPerSecond(1.5, 3.5));
-        odd.push_back(oddHarmonicsDb(x, 0.4, 0.8, 110.0));
+        if (clean.empty()) clean = x;
+        added.push_back(addedDb(x, clean, 0.05, 0.8));
         loud.push_back(20.0 * std::log10(std::max(e.v[40], 1.0e-9)));
-        s += (s.empty() ? "" : "; ") + std::string("drive ") + num(static_cast<double>(d)) + ": 60 dB down after " +
-             sec(e.fallTime(60.0)) + ", harmonics " + db(odd.back());
+        s += (s.empty() ? "" : "; ") + std::string("drive ") + num(static_cast<double>(d)) + ": loses " + db(fall.back()) +
+             " a second, 60 dB down after " + sec(e.fallTime(60.0)) + ", added harmonics " + db(added.back());
     }
     check(std::fabs(fall[0] - fall[1]) < 0.5 && std::fabs(fall[0] - fall[2]) < 0.5 && fall[0] > 5.0,
           "Plucked string: Harmonic Drive does not change how long the string rings", s);
-    check(odd[1] > odd[0] + 0.3 && odd[2] > odd[1] + 3.0 && std::fabs(loud[2] - loud[0]) < 6.0,
+    check(added[0] < -100.0 && added[1] > -50.0 && added[2] > added[1] + 6.0 && std::fabs(loud[2] - loud[0]) < 6.0,
           "Plucked string: Harmonic Drive adds harmonics",
           s + "; loudness moves " + db(loud[2] - loud[0]) + " from none to full");
 }
 
 void gate_String_LengthKnob() {
-    const ControlDecl* c = control("Phys.Length");
+    const ControlDecl* c = control("Phys.StringRing");
     if (!c) {
-        check(false, "Plucked string: the LENGTH knob sets how long it rings", "there is no such knob");
+        check(false, "Plucked string: the STRING RING knob sets how long it rings", "there is no such knob");
         return;
     }
     const auto spec = hem::ui::paramSpec(c->param);
@@ -218,7 +213,7 @@ void gate_String_LengthKnob() {
         t.push_back(Envelope(k.play(45, 16.0, 16.0)).fallTime(60.0));
     }
     check(t[0] < 0.6 && t[1] > 2.0 && t[2] > 2.0 * t[1],
-          "Plucked string: the LENGTH knob sets how long it rings",
+          "Plucked string: the STRING RING knob sets how long it rings",
           "60 dB down after " + sec(t[0]) + " at the left stop, " + sec(t[1]) + " at the factory setting, " +
           sec(t[2]) + " at the right stop");
 }
@@ -285,7 +280,63 @@ void gate_Pan_Sweep() {
 }
 
 // ===========================================================================
-// 4. Songs saved by 0.1.3
+// 4. Notes on top of ringing notes
+// ===========================================================================
+
+// The biggest corner in the waveform: a click is a jump, and a jump is large
+// here where a low smooth tone is not.
+double corner(const std::vector<float>& x, double from, double to) {
+    double d = 0.0;
+    for (auto i = static_cast<std::size_t>(from * kSr) + 2; i < std::min(x.size(), static_cast<std::size_t>(to * kSr)); ++i)
+        d = std::max(d, std::fabs(static_cast<double>(x[i]) - 2.0 * static_cast<double>(x[i - 1]) + static_cast<double>(x[i - 2])));
+    return d;
+}
+
+void gate_KeyUp_And_NewNotes() {
+    // Let go after 1 s: the 808 fades in a quarter second, no thud, no hum.
+    Keys k(k808);
+    const auto x = k.play(36, 1.0, 2.0);
+    const Envelope e(x);
+    check(e.dbAt(0.95) > -20.0 && e.dbAt(1.4) < -60.0,
+          "808: letting go of the key ends the note in a quarter second",
+          "level just before " + db(e.dbAt(0.95)) + ", 0.4 s after " + db(e.dbAt(1.4)));
+
+    // Twenty 808 notes on top of each other, all keys held: more notes than
+    // the synth has voices, and none may click. A click would be as tall as
+    // the note it cuts (over 0.1 here).
+    Keys m(k808);
+    m.bus.set(ParamId::Phys_HarmonicDrive, 0.0f);
+    m.bus.set(ParamId::Phys_PitchEnvelope, 0.0f);
+    std::vector<float> all;
+    for (int i = 0; i < 20; ++i) {
+        m.bus.set(hem::ui::keyboardKeyParam(24 + i), 1.0f);
+        m.run(all, 0.1);
+    }
+    // One key struck again and again while it rings.
+    for (int i = 0; i < 10; ++i) {
+        m.bus.set(hem::ui::keyboardKeyParam(30), i % 2 ? 1.0f : 0.0f);
+        m.run(all, 0.1);
+    }
+    const double c = corner(all, 0.0, 3.0);
+    check(peak({kSr, 2, {all, all}}) > 0.3 && c < 0.02,
+          "808: new notes on top of ringing ones never click", "biggest corner in the wave " + num(c));
+
+    // The beat's 808 row hit every beat, each hit cutting the last.
+    Session pad;
+    pad.bus.set(ParamId::Phys_HarmonicDrive, 0.0f);
+    pad.bus.set(ParamId::Phys_PitchEnvelope, 0.0f);
+    hem::midi::BeatPattern bp;
+    bp.clear();
+    for (std::size_t st = 0; st < 32; st += 3) bp.row(static_cast<hem::midi::DrumLane>(0)).steps[st].on = true;
+    pad.glue.setBeatPattern(bp);
+    pad.frame();
+    const auto p = pad.listen(4 * kSr).channels[0];
+    check(corner(p, 0.0, 4.0) < 0.01, "808: hits on the beat's 808 row that cut a ringing one never click",
+          "biggest corner in the wave " + num(corner(p, 0.0, 4.0)));
+}
+
+// ===========================================================================
+// 5. Songs saved by 0.1.3
 // ===========================================================================
 
 // Open one of the 0.1.3 songs the way the OPEN button does.
@@ -331,6 +382,115 @@ void gate_OldSongs_SoundTheSame() {
     }
 }
 
+// Today's voices in old-song mode against the 0.1.3 voices themselves: every
+// instrument, every knob, chords, slides, bends, more notes than voices.
+void gate_OldVoices_BitForBit() {
+    std::mt19937 rng(1234);
+    const auto pick = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    double worstDiff = 0.0, loudest = 0.0;
+    int    notes = 0;
+    for (int take = 0; take < 30; ++take) {
+        hem::dsp::KeyboardSynth  now;
+        hem::v013::KeyboardSynth was;
+        now.setSampleRate(kSr);
+        was.setSampleRate(kSr);
+        hem::dsp::ForgeParams  a;
+        hem::v013::ForgeParams b;
+        a.stringRing = a.subRing = 0.0f;
+        a.mode = b.mode = take % 3;
+        std::vector<int> down;
+        for (int block = 0; block < 120; ++block) {
+            if (block % 15 == 0) {
+                a.stringTension = b.stringTension = pick(0.0f, 1.0f);
+                a.pickPosition  = b.pickPosition  = pick(0.0f, 1.0f);
+                a.bodyResonance = b.bodyResonance = pick(0.0f, 1.0f);
+                a.subWeight     = b.subWeight     = pick(0.0f, 1.0f);
+                a.harmonicDrive = b.harmonicDrive = pick(0.0f, 1.0f);
+                a.pitchEnvelope = b.pitchEnvelope = pick(0.0f, 1.0f);
+                a.exciterType   = b.exciterType   = pick(0.0f, 1.0f);
+                a.fretBuzz      = b.fretBuzz      = pick(0.0f, 1.0f) > 0.5f ? pick(0.0f, 1.0f) : 0.0f;
+                a.subSaturation = b.subSaturation = pick(0.0f, 1.0f) > 0.5f ? pick(0.0f, 1.0f) : 0.0f;
+                a.glideTime     = b.glideTime     = pick(0.0f, 0.4f);
+                a.woodDamping   = b.woodDamping   = pick(0.0f, 1.0f);
+                a.pitchBend     = b.pitchBend     = pick(-1.0f, 1.0f);
+                a.modWheel      = b.modWheel      = pick(0.0f, 1.0f);
+                now.setParams(a);
+                was.setParams(b);
+            }
+            if (pick(0.0f, 1.0f) < 0.4f) {
+                const int   n = static_cast<int>(pick(24.0f, 84.0f));
+                const float v = pick(0.2f, 1.0f);
+                now.noteOn(n, v);
+                was.noteOn(n, v);
+                down.push_back(n);
+                ++notes;
+            }
+            if (down.size() > 7 || (!down.empty() && pick(0.0f, 1.0f) < 0.3f)) {
+                now.noteOff(down.front());
+                was.noteOff(down.front());
+                down.erase(down.begin());
+            }
+            for (int i = 0; i < 256; ++i) {
+                const float x = now.process(), y = was.process();
+                worstDiff = std::max(worstDiff, std::fabs(static_cast<double>(x - y)));
+                loudest   = std::max(loudest, std::fabs(static_cast<double>(y)));
+            }
+        }
+    }
+    check(worstDiff < 1.0e-6 && loudest > 0.3 && notes > 1000,
+          "Old songs: the strings, fiddle and 808 are the 0.1.3 ones, sample for sample, at every knob setting",
+          std::to_string(notes) + " notes, biggest difference " + num(worstDiff));
+}
+
+void gate_OldSongs_LengthAndNew() {
+    // In an old song, 808 LENGTH brings in the new 808 and nothing else, and
+    // STRING RING the new strings and nothing else. The song says so.
+    for (const auto& [knob, mark, other] : {std::array{ParamId::Phys_SubLength, ParamId::Song_Old808, ParamId::Song_OldStrings},
+                                            std::array{ParamId::Phys_StringRing, ParamId::Song_OldStrings, ParamId::Song_Old808}}) {
+        Session s;
+        openOld(s, 2);
+        const auto on = [&](ParamId p) { return s.bus.get(p) >= 0.5f; };
+        s.frame();   // looking at it changes nothing
+        const bool old = on(mark) && on(other) && on(ParamId::Song_OldPanLaw) && s.status.find("older song") != std::string::npos;
+        s.bus.set(knob, 0.9f);
+        s.frame();
+        const std::string said = s.glue.takeStatus();
+        const double d = worst(s.bounce("old_song_length"), oldBounce(2));
+        check(old && !on(mark) && on(other) && on(ParamId::Song_OldPanLaw) && !said.empty() && d > 0.01,
+              knob == ParamId::Phys_SubLength
+                  ? "Old songs: turning 808 LENGTH brings in the new 808 and leaves the rest old"
+                  : "Old songs: turning STRING RING brings in the new strings and leaves the rest old",
+              "\"" + said + "\"");
+    }
+
+    Session s;
+    openOld(s, 2);
+    // NEW after an old song: new sound, and it stays new through SAVE and OPEN.
+    s.press(ParamId::FileNew, freshDir("old_song_new"));
+    s.frame();
+    const auto listenTo = [](Session& t) {
+        t.bus.set(ParamId::Phys_Mode, 2.0f);
+        t.glue.setPianoRoll({mk(0, 16, 36)});
+        t.frame();
+        return t.bounce("old_song_new_bounce");
+    };
+    addTone(s, "Song", 220.0, 2.0, 0.3);
+    s.bus.set(ParamId::Phys_SubLength, 0.85f);
+    const WavBuffer fresh = listenTo(s);
+    const std::string dir = freshDir("new_song");
+    s.press(ParamId::FileSave, dir);
+    Session t;
+    openOld(t, 1);   // an old song was open before
+    t.press(ParamId::FileOpen, dir);
+    const bool nw = t.status.find("older song") == std::string::npos;
+    t.frame();
+    const double length = static_cast<double>(t.bus.get(ParamId::Phys_SubLength));
+    const double again = worst(listenTo(t), fresh);
+    check(nw && again == 0.0 && std::fabs(length - 0.85) < 1.0e-6 && Envelope(fresh.channels[0]).dbAt(1.5) > -24.0,
+          "New songs: SAVE and OPEN keep the new sound and the 808 LENGTH setting",
+          "biggest difference after opening again " + num(again) + ", 808 LENGTH " + num(length));
+}
+
 } // namespace
 
 void runSoundGates() {
@@ -342,7 +502,10 @@ void runSoundGates() {
     gate_String_LengthKnob();
     gate_Centre_PlaysAtTheFilesLevel();
     gate_Pan_Sweep();
+    gate_KeyUp_And_NewNotes();
     gate_OldSongs_SoundTheSame();
+    gate_OldVoices_BitForBit();
+    gate_OldSongs_LengthAndNew();
 }
 
 } // namespace hem::test

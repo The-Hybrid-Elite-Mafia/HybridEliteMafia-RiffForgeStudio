@@ -3,6 +3,7 @@
 #include "core/SnapshotCell.hpp"
 #include <array>
 #include <atomic>
+#include "ui/ArrangeEditor.hpp"
 #include "ui/ParamBus.hpp"
 #include "ui/SongHistory.hpp"
 #include "daw/Timeline.hpp"
@@ -108,6 +109,10 @@ public:
     const std::array<std::string, 4>& forgeLayerNames() const noexcept { return forgeLayerNames_; }
     void applyPendingNotes() noexcept;
     hem::dsp::ForgeParams forgeParams() const noexcept;
+
+    // A song saved before 0.1.4: its tracks keep the pan law they were mixed
+    // with (centre 3 dB down).
+    bool oldPanLaw() const noexcept { return oldPan_.load(std::memory_order_relaxed); }
     hem::ai::TagSet&             aceTags()         noexcept { return aceTags_; }
     // The ACE-Step lyric script as typed in the LYRIC SCRIPT EDITOR:
     // bracketed section lines ("[Verse 1]") with the words under them.
@@ -229,6 +234,9 @@ public:
     // Undo, redo and deleting tracks.
     SongHistory&       history()       noexcept { return history_; }
     const SongHistory& history() const noexcept { return history_; }
+    // The picked clip or track, and what the mouse does to clips.
+    ArrangeEditor&       arrange()       noexcept { return arrange_; }
+    const ArrangeEditor& arrange() const noexcept { return arrange_; }
     // Tell the controls which mixer channel each track row plays through.
     void publishRows(ParamBus& bus) const;
     // A deleted track's channel. Leaving: its solo no longer counts. Silent:
@@ -315,6 +323,7 @@ private:
     hem::instruments::ForgedPlayer          rollForged_;
     hem::RiffLab                 riffLab_;
     SongHistory                  history_;
+    ArrangeEditor                arrange_;
     std::array<std::atomic<int>, kMixerChannels> closing_{};
     std::atomic<std::uint64_t>   framesRendered_{0};
     std::string                  status_;
@@ -351,6 +360,9 @@ private:
     std::atomic<float> physGlide_{0.0f};
     std::atomic<float> physWoodDamp_{0.5f};
     std::atomic<int>   physMode_{0};
+    std::atomic<float> physStringRing_{4.0f};   // seconds; 0 = as in songs saved before 0.1.4
+    std::atomic<float> physSubRing_{4.0f};
+    std::atomic<bool>  oldPan_{false};
     std::atomic<float> kbBend_{0.0f};   // pitch wheel -1..+1
     std::atomic<float> kbMod_{0.0f};    // mod wheel 0..1 (vibrato)
     hem::vst::InsertChain masterInserts_;

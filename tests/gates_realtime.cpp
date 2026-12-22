@@ -442,7 +442,7 @@ void gate_Timeline_ConcurrentEditWhilePlaying() {
     // A constant 0.25 source through a centre-panned unity track renders as
     // one flat level per track, so every block the reader renders must be
     // exactly 0, 1 or 2 tracks' worth -- anything else is a torn read.
-    const float v   = 0.25f * static_cast<float>(std::cos(kPi / 4.0));
+    const float v   = 0.25f;
     const auto  src = constSource(1 << 16, 0.25f);
     const auto  pl  = placeAt(0, 1 << 16);
 
@@ -555,15 +555,14 @@ void gate_Bounce_IsolatedFromLiveEngine() {
           "Bounce: live transport, position, pattern, mute/solo and triggers untouched");
 
     // Track stems: each file holds exactly its own track, scaled by the
-    // centre pan law and the master fader, with no beat-lane bleed.
+    // master fader, with no beat-lane bleed.
     const std::string dir = "build/_rt_stems";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     const int n = hem::project::bounceTimelineStemsToDir(glue, bus, dir, 1.0);
     const auto s1 = hem::project::readWav(dir + "/01_Gtr.wav");
     const auto s2 = hem::project::readWav(dir + "/02_Fiddle_Muted.wav");
-    const float k = static_cast<float>(std::cos(kPi / 4.0)) *
-                    hem::faderGain(bus.get(ParamId::Track_MasterFader));
+    const float k = hem::faderGain(bus.get(ParamId::Track_MasterFader));
     auto maxErr = [&](const hem::project::WavBuffer& got, const hem::SourceBuffer& want) {
         if (got.numChannels != 2 || got.numFrames() != want.frames()) return 1.0e9f;
         float e = 0.0f;
