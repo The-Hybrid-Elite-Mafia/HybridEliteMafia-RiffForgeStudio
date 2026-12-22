@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace hem::vst {
 
@@ -58,6 +59,19 @@ public:
     // Drag-reorder: take the plugin out of `from` and drop it at `to`; the
     // slots in between shift by one to make room.
     bool move(int from, int to);
+
+    // Something in a copied rack that is not as it was in the original.
+    struct CopyProblem {
+        int         slot = 0;           // 0..5
+        std::string plugin;             // the plugin's name
+        std::string reason;
+        bool        missing = false;    // true: not in the copy at all
+    };
+    // Fill this rack with new copies of `other`'s plugins: same slots,
+    // settings, bypass and wet/dry. `other` keeps its own plugins (one
+    // plugin cannot be run from two threads). A bypassed plugin without
+    // latency does nothing to the sound and is left out.
+    std::vector<CopyProblem> copyPluginsFrom(const InsertChain& other);
 
     // The plugin in a slot (parameters, editor, state...), or null if empty.
     Vst3Plugin*       plugin(int slot) noexcept;

@@ -446,6 +446,42 @@ void gate_Bounce_ForgedInstrument() {
     check(worst(slowLive, live) > 0.01 && worst(slow, slowLive) < 1.0e-6,
           "BOUNCE forged instrument: the Forger's ATTACK and SUSTAIN knobs are in the bounce",
           "largest difference from live " + num(worst(slow, slowLive)));
+
+    // STOP in the middle of a note, PLAY again: the same sound every time.
+    s.listen(kSr / 5);
+    const WavBuffer again = s.listen(4LL * kSr);
+    check(worst(again, slowLive) < 1.0e-6,
+          "FORGED instrument: STOP in the middle of a note, then PLAY, sounds the same as the first time",
+          "largest difference " + num(worst(again, slowLive)));
+
+    s.bus.set(ParamId::OneNote_RoundRobin, 4.0f);
+    s.frame();
+    s.listen(kSr);   // leaves the round robin part way through its takes
+    const WavBuffer rrLive = s.listen(4LL * kSr);
+    WavBuffer rr = s.bounce("forged_round_robin");
+    for (auto& ch : rr.channels) ch.resize(static_cast<std::size_t>(4LL * kSr), 0.0f);
+    check(worst(rrLive, again) > 0.001 && worst(rr, rrLive) < 1.0e-6,
+          "BOUNCE forged instrument: with ROUND ROBIN on, the bounce plays the same takes as playback",
+          "largest difference from live " + num(worst(rr, rrLive)));
+}
+
+void gate_Bounce_LastEchoIsKept() {
+    // A click 10 ms before the end of a 4 s song, sent to the delay: its
+    // first echo comes 375 ms later, after a gap of silence.
+    Session s;
+    auto src = toneSource(1000.0, 0.005, 0.5);
+    hem::ClipPlacement pl;
+    pl.timelineStartSamples = static_cast<std::int64_t>(3.99 * kSr);
+    pl.lengthSamples        = src->frames();
+    auto& tl = s.glue.timeline();
+    tl.addClipToTrack(tl.addTrack("Click"), src, pl);
+    s.bus.set(mixerParam(0, MixerField::AuxB), 1.0f);
+    s.frame();
+    const WavBuffer w = s.bounce("echo");
+    check(peak(w, 3.98, 4.0) > 0.1 && peak(w, 4.3, 4.5) > 0.01,
+          "BOUNCE ring-out: an echo that comes after a gap of silence at the end is in the file",
+          "click " + num(peak(w, 3.98, 4.0)) + ", echo " + num(peak(w, 4.3, 4.5)) + ", file " +
+          num(static_cast<double>(w.numFrames()) / kSr) + " s");
 }
 
 void gate_Bounce_RollLengthAndEnding() {
@@ -579,6 +615,27 @@ void gate_Stems_FixedLengthHelpers() {
 // 3. Forger: the instrument is saved with the project
 // ===========================================================================
 
+// Not the Forger, but the same button: SAVE reads a plugin's settings the
+// same way the bounce does.
+void gate_Save_PluginKnobTurnedWhileStopped() {
+    const std::string dir = freshDir("save_knob");
+    {
+        Session s;
+        addTone(s, "Lead", 220.0, 1.0);
+        Vst3Plugin* p = loadOnTrack(s, 0, 0, fx::kGainName);
+        if (!p) { check(false, "SAVE plugin knob: the test plugin loads"); return; }
+        p->setParameter(fx::kGainParam, 0.35);
+        s.press(ParamId::FileSave, dir);
+    }
+    Session s;
+    s.press(ParamId::FileOpen, dir);
+    const Vst3Plugin* p = s.glue.channelInserts(0).plugin(0);
+    const double knob = p ? p->parameter(fx::kGainParam) : -1.0;
+    check(std::fabs(knob - 0.35) < 1.0e-9,
+          "SAVE: a plugin knob turned while playback is stopped is in the saved project",
+          "knob set to 0.35, reopened at " + num(knob));
+}
+
 void gate_Forger_SaveAndReopen() {
     const std::string dir = freshDir("forger_project");
     const auto l1 = pluck(220.0, 1.5);
@@ -692,6 +749,35 @@ void gate_Forger_MissingLayerFile() {
           "FORGER save: if a layer's sound file is gone, OPEN names the missing layer", msg);
 }
 
+void gate_Forger_MissingLayerWarningStays() {
+    // One layer of two is lost. The other one is rebuilt after OPEN: its
+    // "instrument ready" message must not wipe the warning off the screen.
+    const std::string dir = freshDir("forger_half_missing");
+    {
+        Session s;
+        s.glue.loadForgeLayer(0, pluck(220.0, 1.0), kSr, "kept note.wav");
+        s.glue.loadForgeLayer(1, pluck(220.0, 1.0), kSr, "lost note.wav");
+        s.frame();
+        s.press(ParamId::FileSave, dir);
+    }
+    std::error_code ec;
+    std::vector<fs::path> gone;
+    for (const auto& de : fs::recursive_directory_iterator(dir, ec))
+        if (de.path().filename() == "forge_layer2.wav") gone.push_back(de.path());
+    for (const auto& f : gone) fs::remove(f, ec);
+
+    Session s;
+    std::string onScreen = s.press(ParamId::FileOpen, dir);
+    for (int i = 0; i < 100; ++i) {   // one second of app frames
+        s.frame();
+        if (auto st = s.glue.takeStatus(); !st.empty()) onScreen = std::move(st);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    check(s.glue.forgeBench().layerCount() == 1 && onScreen.find("lost note.wav") != std::string::npos,
+          "FORGER save: the missing-layer warning stays on screen while the other layer is rebuilt",
+          onScreen);
+}
+
 } // namespace
 
 void runExportGates() {
@@ -702,13 +788,16 @@ void runExportGates() {
     gate_Bounce_PluginThatWontOpen();
     gate_Bounce_ForgedInstrument();
     gate_Bounce_RollLengthAndEnding();
+    gate_Bounce_LastEchoIsKept();
     gate_Stems_RollOnlyInItsOwnStem();
     gate_Stems_RollOnlySong();
     gate_Stems_FixedLengthHelpers();
+    gate_Save_PluginKnobTurnedWhileStopped();
     gate_Forger_SaveAndReopen();
     gate_Forger_ReopenKeepsTheChosenInstrument();
     gate_Forger_OpeningAnotherProject();
     gate_Forger_MissingLayerFile();
+    gate_Forger_MissingLayerWarningStays();
     std::error_code ec;
     fs::remove_all(kRoot, ec);
 }

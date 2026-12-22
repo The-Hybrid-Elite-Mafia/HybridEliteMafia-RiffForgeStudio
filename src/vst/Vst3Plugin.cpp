@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <thread>
@@ -375,6 +376,7 @@ struct Vst3Plugin::Impl final : public sv::IComponentHandler {
     void teardown() noexcept;
     void rebuildMidiMap();
     void syncControllerFromComponent();
+    void deliverWaitingParams() noexcept;
 
     // ---- audio-thread helpers ----------------------------------------------
     void processChunk(const float* inL, const float* inR, float* outL, float* outR, int n,
@@ -387,6 +389,7 @@ struct Vst3Plugin::Impl final : public sv::IComponentHandler {
     void forwardOutputChanges() noexcept;
     void flushWithoutAudio(int chunkStart, int totalFrames, const MidiEvent* events,
                            int numEvents) noexcept;
+    void runEmptyBlock() noexcept;
     void delayedDry(const float* in, std::vector<float>& ring, float* out, int n,
                     std::size_t pos) noexcept;
 };
@@ -849,6 +852,12 @@ void Vst3Plugin::Impl::flushWithoutAudio(int chunkStart, int totalFrames,
     if (!pending) return;
 
     gatherChanges(totalFrames - chunkStart, chunkStart, totalFrames, events, numEvents, true);
+    runEmptyBlock();
+}
+
+// One zero-length process call: hands over what gatherChanges() or
+// deliverWaitingParams() collected, without any audio.
+void Vst3Plugin::Impl::runEmptyBlock() noexcept {
     sv::AudioBusBuffers* const savedInputs  = data.inputs;
     sv::AudioBusBuffers* const savedOutputs = data.outputs;
     const sb::int32 savedNumInputs  = data.numInputs;
@@ -864,6 +873,33 @@ void Vst3Plugin::Impl::flushWithoutAudio(int chunkStart, int totalFrames,
     data.numInputs  = savedNumInputs;
     data.numOutputs = savedNumOutputs;
     forwardOutputChanges();
+}
+
+// Knob moves reach the plugin's audio part with the next audio block. While
+// playback is stopped no block comes, so the audio part -- which is where
+// the saved state is read from -- would still hold the old values.
+void Vst3Plugin::Impl::deliverWaitingParams() noexcept {
+    // While the song plays, the next audio block (milliseconds away) takes
+    // them by itself: give it the chance, so playback is never interrupted.
+    for (int ms = 0; ms < 50 && !uiParams.empty(); ++ms)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (uiParams.empty() || !active) return;
+
+    suspendAudio();
+    ParamMessage message;
+    while (uiParams.peek(message)) {
+        inChanges.clear();
+        outChanges.clear();
+        inEvents.clear();
+        outEvents.clear();
+        while (uiParams.peek(message)) {
+            if (inChanges.find(message.id) == nullptr && inChanges.full()) break;
+            inChanges.add(message.id, 0, message.value);
+            uiParams.pop();
+        }
+        runEmptyBlock();
+    }
+    resumeAudio();
 }
 
 void Vst3Plugin::Impl::delayedDry(const float* in, std::vector<float>& ring, float* out, int n,
@@ -1186,6 +1222,7 @@ struct StateReader {
 } // namespace
 
 std::vector<std::uint8_t> Vst3Plugin::saveState() const {
+    impl_->deliverWaitingParams();
     const Impl& s = *impl_;
     sb::MemoryStream componentState;
     sb::MemoryStream controllerState;

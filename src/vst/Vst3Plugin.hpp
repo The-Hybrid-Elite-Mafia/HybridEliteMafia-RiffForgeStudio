@@ -155,7 +155,8 @@ public:
 
     // ---- state for the project file (UI thread) ---------------------------
     // Everything the plugin wants remembered, as one block of bytes. Embed
-    // it in the .hemproj as-is.
+    // it in the .hemproj as-is. Knob moves the audio thread has not picked
+    // up yet (playback is stopped) are delivered first, so they are in it.
     std::vector<std::uint8_t> saveState() const;
     // Put a saved block back. Fails (and changes nothing) if the bytes were
     // saved by a different plugin or are damaged.

@@ -19,6 +19,8 @@ public:
 
     void noteOn()  noexcept { stage_ = Stage::Attack; }
     void noteOff() noexcept { stage_ = Stage::Release; relStart_ = value_; }
+    // Cut to silence: the next noteOn() starts its attack from zero.
+    void reset()   noexcept { stage_ = Stage::Idle; value_ = 0.0f; relStart_ = 0.0f; }
 
     bool  isIdle() const noexcept { return stage_ == Stage::Idle; }
     float value() const noexcept  { return value_; }

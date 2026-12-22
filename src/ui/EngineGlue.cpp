@@ -62,6 +62,18 @@ void EngineGlue::setPianoRoll(std::vector<hem::midi::Note> notes) {
     rollDirty_ = true;
 }
 
+void EngineGlue::publishPianoRoll() {
+    auto snap = std::make_unique<hem::midi::RollSnapshot>(hem::midi::renderRoll(roll_.notes(), rollSettings_));
+    rollLoopTicks_ = snap->loopTicks;
+    rollCell_.publish(std::move(snap));
+    rollDirty_ = false;
+}
+
+void EngineGlue::silencePianoRoll() {
+    roll_.notes().clear();
+    publishPianoRoll();
+}
+
 void EngineGlue::publishBeatPattern() {
     beatCell_.publish(std::make_unique<const hem::midi::BeatPattern>(beatPattern_));
 }
@@ -275,13 +287,22 @@ const char* EngineGlue::defaultAceLyrics() noexcept {
     return "[Intro - Solo Banjo Riff]\n\n[Verse 1]\n\n[Hook / Chorus]\n\n[Verse 2]\n\n[Outro]\n";
 }
 
+std::vector<float> EngineGlue::toSessionRate(std::vector<float> mono, int fileRate) const {
+    if (fileRate <= 0 || static_cast<double>(fileRate) == sr_) return mono;
+    std::vector<std::vector<float>> ch{std::move(mono)};
+    ch = hem::dsp::resampleChannels(std::move(ch), fileRate, static_cast<int>(sr_));
+    return std::move(ch[0]);
+}
+
+void EngineGlue::restoreForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name) {
+    if (slot < 0 || slot > 3 || mono.empty()) return;
+    forge_.setLayer(slot, toSessionRate(std::move(mono), fileRate));
+    forgeLayerNames_[static_cast<std::size_t>(slot)] = std::move(name);
+}
+
 void EngineGlue::loadForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name) {
     if (slot < 0 || slot > 3 || mono.empty()) return;
-    if (fileRate > 0 && static_cast<double>(fileRate) != sr_) {
-        std::vector<std::vector<float>> ch{std::move(mono)};
-        ch = hem::dsp::resampleChannels(std::move(ch), fileRate, static_cast<int>(sr_));
-        mono = std::move(ch[0]);
-    }
+    mono = toSessionRate(std::move(mono), fileRate);
     const double secs = static_cast<double>(mono.size()) / sr_;
     forge_.setLayer(slot, std::move(mono));
     forgeLayerNames_[static_cast<std::size_t>(slot)] = name;
@@ -293,6 +314,8 @@ void EngineGlue::loadForgeLayer(int slot, std::vector<float> mono, int fileRate,
 
 void EngineGlue::resetForge() {
     forgeLayerNames_ = {};
+    forgeUseNext_ = false;
+    forgeKnobShadowSet_ = false;   // knobs set by NEW / OPEN are not knob moves
     forge_.clear();
     forgeListening_.store(false, std::memory_order_relaxed);
     forgeCell_.publish(std::make_unique<const hem::instruments::ForgedPatch>());
@@ -389,12 +412,17 @@ void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     setBeatPattern(other.beatPattern_);
     roll_.notes() = other.roll_.notes();
     rollSettings_ = other.rollSettings_;
-    {
-        auto snap = std::make_unique<hem::midi::RollSnapshot>(hem::midi::renderRoll(roll_.notes(), rollSettings_));
-        rollLoopTicks_ = snap->loopTicks;
-        rollCell_.publish(std::move(snap));
-        rollDirty_ = false;
-    }
+    publishPianoRoll();
+
+    // The forged instrument as it plays now, with its playing knobs.
+    forgeCell_.publish(std::make_unique<const hem::instruments::ForgedPatch>(*other.forgeCell_.pin()));
+    fAtk_.store(other.fAtk_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fDec_.store(other.fDec_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fSus_.store(other.fSus_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fRel_.store(other.fRel_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fVelTrack_.store(other.fVelTrack_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fRoundRobin_.store(other.fRoundRobin_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    fPoly_.store(other.fPoly_.load(std::memory_order_relaxed), std::memory_order_relaxed);
 
     for (int s = 0; s < kMixerStrips; ++s) {
         const StripParams p = other.strip(s);
@@ -438,6 +466,26 @@ void EngineGlue::copyProjectStateFrom(const EngineGlue& other) {
     }
     patternLength_.store(other.patternLength_.load(std::memory_order_relaxed), std::memory_order_relaxed);
     stepScale_.store(other.stepScale_.load(std::memory_order_relaxed), std::memory_order_relaxed);
+}
+
+std::vector<std::string> EngineGlue::copyInsertsFrom(const EngineGlue& other) {
+    std::vector<std::string> problems;
+    const auto copyRack = [&](hem::vst::InsertChain& to, const hem::vst::InsertChain& from,
+                              const std::string& where) {
+        if (from.occupiedCount() == 0) return;
+        std::string err;
+        to.setProcessSetup({sr_, 512, true}, err);   // tell the plugins this is a bounce
+        for (const auto& p : to.copyPluginsFrom(from))
+            problems.push_back((p.missing ? "WITHOUT " : "CHECK the settings of ") + p.plugin + " (" +
+                               where + ", slot " + std::to_string(p.slot + 1) + "): " + p.reason);
+    };
+    for (int ch = 0; ch < kMixerChannels && ch < timeline_.numTracks(); ++ch) {
+        if (timeline_.track(ch).mute() || strip(ch).mute) continue;
+        const auto i = static_cast<std::size_t>(ch);
+        copyRack(channelInserts_[i], other.channelInserts_[i], "track " + std::to_string(ch + 1));
+    }
+    copyRack(masterInserts_, other.masterInserts_, "master");
+    return problems;
 }
 
 EngineGlue::BeatControls EngineGlue::beatControls() const noexcept {
@@ -658,10 +706,7 @@ void EngineGlue::sync(ParamBus& bus) {
         rs.arpeggiate  = bus.get(ParamId::Piano_Arpeggiator) >= 0.5f;
         if (rollDirty_ || !(rs == rollSettings_)) {
             rollSettings_ = rs;
-            auto snap = std::make_unique<hem::midi::RollSnapshot>(hem::midi::renderRoll(roll_.notes(), rs));
-            rollLoopTicks_ = snap->loopTicks;
-            rollCell_.publish(std::move(snap));
-            rollDirty_ = false;
+            publishPianoRoll();
         }
     }
     syncForge(bus);

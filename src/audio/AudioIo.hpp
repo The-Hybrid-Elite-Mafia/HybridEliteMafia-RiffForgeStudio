@@ -53,9 +53,9 @@ public:
     void process(const float* inInterleaved, float* outInterleaved,
                  std::size_t numFrames) noexcept;
 
-    // Song position from which the beat engine starts no new notes (notes
-    // already sounding ring out). Bounces use it for a natural ending;
-    // default: never.
+    // Song position from which the beat engine and the piano roll start no
+    // new notes (notes already sounding ring out). Bounces use it for a
+    // natural ending; default: never.
     void setTriggerEnd(std::int64_t songPos) noexcept { triggerEnd_ = songPos; }
 
     // Frames the output trails the song position by: the master

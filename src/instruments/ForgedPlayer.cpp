@@ -19,7 +19,7 @@ void ForgedPlayer::setSampleRate(double sr) noexcept {
 
 void ForgedPlayer::setPatch(const ForgedPatch* p) noexcept {
     if (p == patch_) return;
-    for (auto& v : voices_) { v.active = false; v.held = false; v.note = -1; }
+    allNotesOff();
     patch_ = p;
 }
 
@@ -74,7 +74,8 @@ void ForgedPlayer::noteOff(int midiNote) noexcept {
 }
 
 void ForgedPlayer::allNotesOff() noexcept {
-    for (auto& v : voices_) { v.active = false; v.held = false; v.note = -1; }
+    for (auto& v : voices_) { v.active = false; v.held = false; v.note = -1; v.env.reset(); }
+    rrCursor_ = 0;   // PLAY from the top always plays the same takes
 }
 
 bool ForgedPlayer::anyActive() const noexcept {

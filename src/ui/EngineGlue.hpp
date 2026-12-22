@@ -56,11 +56,18 @@ public:
     // Pull continuous parameters only; consumes no trigger.
     void pullParams(const ParamBus& bus) noexcept;
 
-    // Copy the project content (timeline tracks, beat pattern, mixer and
-    // synth parameters) from `other`. Voices and transport stay untouched,
-    // so a fresh EngineGlue renders the same project from silence at 0.
+    // Copy the project content (timeline tracks, beat pattern, piano roll,
+    // forged instrument, mixer and synth parameters) from `other`. Voices
+    // and transport stay untouched, so a fresh EngineGlue renders the same
+    // project from silence at 0. Plugins are copied by copyInsertsFrom().
     // Must run on the thread that edits `other`.
     void copyProjectStateFrom(const EngineGlue& other);
+
+    // Offline renders: open fresh copies of `other`'s insert plugins (master
+    // rack and every track that can be heard here; muted tracks are skipped,
+    // so call it after muting). Returns what could not be copied, in plain
+    // words. Must run on the thread that edits `other`.
+    std::vector<std::string> copyInsertsFrom(const EngineGlue& other);
 
     hem::Transport&              transport()       noexcept { return transport_; }
     const hem::Transport&        transport() const noexcept { return transport_; }
@@ -82,7 +89,7 @@ public:
     hem::instruments::ForgeBench&   forgeBench()   noexcept { return forge_; }
     // Wait for a running forger rebuild and publish it (tests / tools).
     void settleForge(const ParamBus& bus);
-    // Forget the forged instrument (NEW project).
+    // Forget the forged instrument (NEW and OPEN).
     void resetForge();
     // Audio thread: feed the sound-card input to the forger's REC INPUT
     // (only while it is listening). Allocation-free.
@@ -93,6 +100,9 @@ public:
     // (resampled to the session rate here), `name` shown on the LAYER
     // button. Switches the keys to the forged instrument. UI thread.
     void loadForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name);
+    // Put a saved layer back (OPEN). Unlike loadForgeLayer() the keys stay
+    // on the instrument the project was saved with.
+    void restoreForgeLayer(int slot, std::vector<float> mono, int fileRate, std::string name);
     // What each forger layer holds ("" = empty), for the LAYER buttons.
     const std::array<std::string, 4>& forgeLayerNames() const noexcept { return forgeLayerNames_; }
     void applyPendingNotes() noexcept;
@@ -121,9 +131,9 @@ public:
     LevelMeters&                 meters()          noexcept { return meters_; }
     // Master-bus VST3 insert rack (6 slots): HEM Twin Bus, HEM Step EQ
     // 5500, third-party effects. Edited on the UI thread; the audio thread
-    // runs it through masterInserts().process(). Live monitoring only --
-    // an offline bounce builds its own glue and does not borrow these
-    // plugin instances (they are not safe to run from two threads).
+    // runs it through masterInserts().process(). An offline bounce never
+    // borrows these plugin instances (they are not safe to run from two
+    // threads): it opens its own copies, see copyInsertsFrom().
     hem::vst::InsertChain&       masterInserts()   noexcept { return masterInserts_; }
     // Per-channel VST3 insert rack (6 slots each) for mixer channels
     // 0..kMixerChannels-1 -- the Track Inspector's 6 slots edit the
@@ -177,6 +187,9 @@ public:
     std::vector<hem::midi::Note>&       editPianoRoll() noexcept { return roll_.notes(); }
     void pianoRollChanged() noexcept { rollDirty_ = true; }
     void setPianoRoll(std::vector<hem::midi::Note> notes);
+    // Offline renders: take every note out of the roll, effective at once
+    // (setPianoRoll() waits for the next sync()).
+    void silencePianoRoll();
     // What playback plays (performance controls applied). Audio thread.
     SnapshotCell<hem::midi::RollSnapshot>::Pin rollSnapshot() const noexcept { return rollCell_.pin(); }
     // UI thread: the snapshot last published (for drawing the loop length).
@@ -232,6 +245,8 @@ public:
 private:
     LevelMeters meters_;
     void publishBeatPattern();
+    void publishPianoRoll();
+    std::vector<float> toSessionRate(std::vector<float> mono, int fileRate) const;
     void syncKeyboard(ParamBus& bus);
     void syncBeat(ParamBus& bus);
     void syncForge(ParamBus& bus);

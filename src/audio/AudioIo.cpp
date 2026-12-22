@@ -481,6 +481,7 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
                 if (rollEdgeCount_ >= static_cast<int>(rollEdges_.size())) return;
                 auto at = static_cast<std::int32_t>(base + (tick - a) * spt);
                 at = std::clamp<std::int32_t>(at, 0, static_cast<std::int32_t>(n) - 1);
+                if (on && renderPos_ + at >= triggerEnd_) return;   // the song is over
                 rollEdges_[static_cast<std::size_t>(rollEdgeCount_++)] = {at, on, ev.pitch, ev.velocity};
             };
             auto scan = [&](double a, double b, double base) {

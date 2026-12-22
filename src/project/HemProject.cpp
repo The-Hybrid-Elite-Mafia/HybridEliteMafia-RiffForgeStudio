@@ -139,6 +139,14 @@ std::vector<std::uint8_t> HemProject::toBytes() const {
         emitChunk(out, "SFZI", p);
     }
 
+    for (const auto& l : forgeLayers) {
+        std::vector<std::uint8_t> p;
+        appendLe32(p, static_cast<std::uint32_t>(l.slot));
+        appendString(p, l.name);
+        appendString(p, l.wavPath);
+        emitChunk(out, "FRGL", p);
+    }
+
     // "VST4" = the full slot (where it sits and which file it came from);
     // older files hold "VST3" chunks, still read below.
     for (const auto& v : vst3Slots) {
@@ -246,6 +254,13 @@ HemProject HemProject::fromBytes(const std::vector<std::uint8_t>& bytes, bool* o
             if (!readString(bytes, off, s.name)) return HemProject{};
             if (!readString(bytes, off, s.sfzPath)) return HemProject{};
             p.sfzInstruments.push_back(std::move(s));
+        } else if (std::memcmp(tag, "FRGL", 4) == 0) {
+            ForgeLayerEntry l{};
+            if (off + 4 > payloadEnd) return HemProject{};
+            l.slot = static_cast<std::int32_t>(readLe32(bytes.data() + off)); off += 4;
+            if (!readString(bytes, off, l.name)) return HemProject{};
+            if (!readString(bytes, off, l.wavPath)) return HemProject{};
+            p.forgeLayers.push_back(std::move(l));
         } else if (std::memcmp(tag, "VST3", 4) == 0) {
             Vst3SlotEntry v{};
             if (!readString(bytes, off, v.pluginId)) return HemProject{};

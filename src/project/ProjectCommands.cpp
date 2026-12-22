@@ -59,9 +59,11 @@ bool isSavedSetting(hem::ui::ParamId id) {
            spec.type == ParamType::Stepped || spec.type == ParamType::Radio;
 }
 
+// `lost` collects the names of sounds whose WAV could not be written.
 HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                             const std::string& clipsDir,
-                            const std::string& clipsRelPrefix) {
+                            const std::string& clipsRelPrefix,
+                            std::vector<std::string>& lost) {
     HemProject p;
     p.bpm = static_cast<double>(bus.get(hem::ui::ParamId::SessionBpm));
     for (int i = 0; i < glue.timeline().numTracks(); ++i) {
@@ -87,7 +89,7 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
             wb.sampleRate  = src->sampleRate;
             wb.numChannels = src->numChannels;
             wb.channels    = src->channels;
-            writeWav(abs, wb, WavFormat::Float32);
+            if (!writeWav(abs, wb, WavFormat::Float32)) lost.push_back(cot.clip.name());
 
             AudioClipEntry ce;
             ce.trackIndex           = i;
@@ -104,13 +106,31 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
             ++ci;
         }
     }
+    // The 1-Note Forger's layers, as they were loaded or recorded.
+    const auto& bench = glue.forgeBench();
+    for (int i = 0; i < hem::instruments::ForgeBench::kSlots; ++i) {
+        if (!bench.hasLayer(i)) continue;
+        const std::string fname = "forge_layer" + std::to_string(i + 1) + ".wav";
+        ForgeLayerEntry le;
+        le.slot    = i;
+        le.name    = glue.forgeLayerNames()[static_cast<std::size_t>(i)];
+        le.wavPath = clipsRelPrefix + "/" + fname;
+        WavBuffer wb;
+        wb.sampleRate  = glue.timeline().sampleRate();
+        wb.numChannels = 1;
+        wb.channels    = {bench.rawLayer(i)};
+        if (!writeWav(clipsDir + "/" + fname, wb, WavFormat::Float32))
+            lost.push_back("forged layer " + std::to_string(i + 1) + " (" + le.name + ")");
+        p.forgeLayers.push_back(std::move(le));
+    }
     // Every saved control setting: mixer, beat pads and rows, knobs and
     // switches. Buttons, keys and the live REC-input switch are not settings.
     for (int id = 0; id < 2048; ++id) {
         const auto pid = static_cast<hem::ui::ParamId>(id);
         if (!isSavedSetting(pid)) continue;
         const float v = bus.get(pid);
-        if (pid == hem::ui::ParamId::Phys_Mode && v >= 2.5f) continue;   // forged layers are not in the file
+        // Keys on the forged instrument, but nothing is forged: don't save silent keys.
+        if (pid == hem::ui::ParamId::Phys_Mode && v >= 2.5f && p.forgeLayers.empty()) continue;
         p.params.push_back({id, v});
     }
     p.aceLyrics    = glue.aceLyrics();
@@ -175,6 +195,41 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         if (mf.parseBytes(mc.smfBytes)) roll = mf.notes();
     }
     glue.setPianoRoll(std::move(roll));
+}
+
+// Put the project's forged layers back and drop the ones of the project that
+// was open before. Returns a piece of the status line ("" = no layers).
+std::string restoreForgeLayers(const HemProject& p, hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
+                               const std::string& projFileDir) {
+    glue.resetForge();
+    bus.set(hem::ui::ParamId::OneNote_RecordInput, 0.0f);
+    std::string missing;
+    for (const auto& l : p.forgeLayers) {
+        const std::filesystem::path stored(l.wavPath);
+        const std::string path = stored.is_absolute()
+            ? stored.string()
+            : (std::filesystem::path(projFileDir) / stored).string();
+        auto wav = readWav(path);
+        if (wav.numFrames() == 0) {
+            missing += ", forged layer " + std::to_string(l.slot + 1) + " (" + l.name + ") is MISSING its sound file";
+            continue;
+        }
+        glue.restoreForgeLayer(l.slot, std::move(wav.channels[0]), wav.sampleRate, l.name);
+    }
+    const int back = glue.forgeBench().layerCount();
+    // Nothing forged: the keys must not stay on an empty instrument.
+    if (back == 0 && bus.get(hem::ui::ParamId::Phys_Mode) >= 2.5f)
+        bus.set(hem::ui::ParamId::Phys_Mode, 0.0f);
+    // Finish the build now: the keys work at once, and the forger's own
+    // "ready" message does not replace OPEN's message (and its warnings).
+    if (back > 0) glue.settleForge(bus);
+    return (back > 0 ? ", " + std::to_string(back) + " forged layer(s)" : std::string()) + missing;
+}
+
+std::string joined(const std::vector<std::string>& parts) {
+    std::string s;
+    for (const auto& p : parts) s += (s.empty() ? "" : "; ") + p;
+    return s;
 }
 
 // Mono-mix the first audio clip found on track `trackIdx`. Returns an
@@ -343,12 +398,16 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         const std::string parent = pp.has_parent_path() ? pp.parent_path().string() : projectDir;
         const std::string clipsAbs = parent + "/" + base + "_clips";
         std::filesystem::create_directories(clipsAbs, ec);
-        auto p = snapshotFromGlue(glue, bus, clipsAbs, base + "_clips");
+        std::vector<std::string> lost;
+        auto p = snapshotFromGlue(glue, bus, clipsAbs, base + "_clips", lost);
         collectPluginSlots(glue, p);
-        if (p.writeToFile(path))
-            return "[FILE] Saved " + path +
-                   " (" + std::to_string(p.audioClips.size()) + " clips)";
-        return "[FILE] Save FAILED to " + path;
+        if (!p.writeToFile(path)) return "[FILE] Save FAILED to " + path;
+        if (!lost.empty())
+            return "[FILE] Save INCOMPLETE: could not write the sound of " + joined(lost) + " -> " + path;
+        return "[FILE] Saved " + path +
+               " (" + std::to_string(p.audioClips.size()) + " clips" +
+               (p.forgeLayers.empty() ? std::string()
+                                      : ", " + std::to_string(p.forgeLayers.size()) + " forged layer(s)") + ")";
     }
 
     if (bus.consume(hem::ui::ParamId::FileOpen)) {
@@ -369,27 +428,35 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
             if (isSavedSetting(pid) && std::isfinite(v)) bus.set(pid, v);
         }
         if (p.hasAceLyrics) glue.aceLyrics() = p.aceLyrics;
+        const std::string forged = restoreForgeLayers(p, glue, bus, pick.parent_path().string());
         const std::string plugs = restorePluginSlots(glue, p);
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
-               std::to_string(p.audioClips.size()) + " clips" +
+               std::to_string(p.audioClips.size()) + " clips" + forged +
                (plugs.empty() ? std::string() : ", " + plugs) + ")";
     }
 
     if (bus.consume(hem::ui::ParamId::FileBounceMaster)) {
         const std::string path =
             projectDir + "/" + timestampedName("master", ".wav");
-        if (bounceSongToWav(glue, bus, path))
-            return "[FILE] Bounced master -> " + path;
-        return "[FILE] Bounce FAILED to " + path;
+        glue.settleForge(bus);   // a layer loaded a moment ago is still being built
+        std::vector<std::string> problems;
+        if (!bounceSongToWav(glue, bus, path, WavFormat::Float32, &problems))
+            return "[FILE] Bounce FAILED to " + path;
+        if (!problems.empty())
+            return "[FILE] Bounced, but " + joined(problems) + " -> " + path;
+        return "[FILE] Bounced master -> " + path;
     }
 
     if (bus.consume(hem::ui::ParamId::FileExportStems)) {
         const std::string stemDir =
             projectDir + "/" + timestampedName("stems", "");
         std::filesystem::create_directories(stemDir, ec);
-        const int n = exportSongStems(glue, bus, stemDir);
-        return "[FILE] Exported " + std::to_string(n) + " stem(s) -> " + stemDir;
+        glue.settleForge(bus);
+        std::vector<std::string> problems;
+        const int n = exportSongStems(glue, bus, stemDir, WavFormat::Float32, &problems);
+        return "[FILE] Exported " + std::to_string(n) + " stem(s)" +
+               (problems.empty() ? std::string() : ", but " + joined(problems)) + " -> " + stemDir;
     }
 
     if (bus.consume(hem::ui::ParamId::FileImportStems)) {

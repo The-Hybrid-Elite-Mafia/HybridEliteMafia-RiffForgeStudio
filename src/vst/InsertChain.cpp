@@ -98,6 +98,28 @@ bool InsertChain::move(int from, int to) {
     return true;
 }
 
+std::vector<InsertChain::CopyProblem> InsertChain::copyPluginsFrom(const InsertChain& other) {
+    std::vector<CopyProblem> problems;
+    clear();
+    for (int slot = 0; slot < kSlotCount; ++slot) {
+        const Vst3Plugin* from = other.plugin(slot);
+        if (from == nullptr || (from->bypassed() && from->latencySamples() == 0)) continue;
+        std::string error;
+        auto copy = Vst3Plugin::create(from->modulePath(), from->classUid(), setup_, error);
+        if (!copy) {
+            problems.push_back({slot, from->name(), error, true});
+            continue;
+        }
+        if (!copy->restoreState(from->saveState(), error))
+            problems.push_back({slot, from->name(), error, false});
+        copy->setBypassed(from->bypassed());
+        copy->setWetMix(from->wetMix());
+        copy->idle();   // carry out a restart the settings asked for (new latency)
+        insert(slot, std::move(copy));
+    }
+    return problems;
+}
+
 Vst3Plugin* InsertChain::plugin(int slot) noexcept {
     return validSlot(slot) ? slots_[static_cast<std::size_t>(slot)].get() : nullptr;
 }

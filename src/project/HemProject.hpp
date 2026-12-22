@@ -13,7 +13,8 @@ namespace hem::project {
 // Then zero or more chunks:
 //   4-byte tag, 4-byte LE payload size, <size> bytes.
 // Tags: "TRCK" (track strip), "MIDI" (midi clip), "SFZI" (sfz instrument
-// path), "VST3" (opaque VST3 state blob), "MIXR" (mixer routing).
+// path), "VST3" (opaque VST3 state blob), "MIXR" (mixer routing), "FRGL"
+// (one 1-Note Forger layer).
 // Reader skips unknown tags for forward compatibility.
 
 inline constexpr std::uint32_t kHemProjMagic   = 0x504D4548u; // 'HEMP' little-endian
@@ -50,6 +51,14 @@ struct SfzInstrumentEntry {
     std::string      sfzPath;
 };
 
+// One loaded 1-Note Forger layer. Its sound is a WAV beside the clips' WAVs;
+// the forger's knobs travel with the other control settings ("PARM").
+struct ForgeLayerEntry {
+    std::int32_t     slot = 0;   // LAYER button 0..3
+    std::string      name;       // what the button shows
+    std::string      wavPath;    // absolute or relative to .hemproj file
+};
+
 struct AudioClipEntry {
     std::int32_t     trackIndex          = 0;
     std::string      name;
@@ -71,6 +80,7 @@ struct HemProject {
     std::vector<AudioClipEntry>     audioClips;
     std::vector<SfzInstrumentEntry> sfzInstruments;
     std::vector<Vst3SlotEntry>      vst3Slots;
+    std::vector<ForgeLayerEntry>    forgeLayers;   // older files have none
     // "PARM": every saved control setting (mixer, beat pads, knobs) as
     // (parameter id, value) pairs. Older files have none.
     std::vector<std::pair<std::int32_t, float>> params;
