@@ -117,8 +117,14 @@ void SongHistory::absorb(EngineGlue& glue, ParamBus& bus) {
     if (started_ && !dragging_ && !unchanged(now_, glue, bus)) now_ = takeStep(glue, bus);
 }
 
+// A take belongs to its armed track, which must be there when the take ends.
+bool SongHistory::recording(const EngineGlue& glue) noexcept {
+    return glue.transport().state() == hem::Transport::State::Recording;
+}
+
 std::string SongHistory::undo(EngineGlue& glue, ParamBus& bus) {
     if (dragging_) return {};
+    if (recording(glue)) return "[UNDO] Not while recording. Press STOP first.";
     capture(glue, bus);
     if (undo_.empty()) return "[UNDO] Nothing to undo.";
     Step to = std::move(undo_.back());
@@ -132,6 +138,7 @@ std::string SongHistory::undo(EngineGlue& glue, ParamBus& bus) {
 
 std::string SongHistory::redo(EngineGlue& glue, ParamBus& bus) {
     if (dragging_) return {};
+    if (recording(glue)) return "[REDO] Not while recording. Press STOP first.";
     capture(glue, bus);
     if (redo_.empty()) return "[REDO] Nothing to redo.";
     Step to = std::move(redo_.back());
@@ -144,7 +151,7 @@ std::string SongHistory::redo(EngineGlue& glue, ParamBus& bus) {
 }
 
 bool SongHistory::deleteTrack(EngineGlue& glue, ParamBus& bus, int row) {
-    if (dragging_ || row < 0 || row >= glue.timeline().numTracks()) return false;
+    if (dragging_ || recording(glue) || row < 0 || row >= glue.timeline().numTracks()) return false;
     capture(glue, bus);
     auto tracks = glue.timeline().tracks();
     tracks.erase(tracks.begin() + row);
@@ -192,7 +199,8 @@ void SongHistory::applyTracks(EngineGlue& glue, ParamBus& bus, std::vector<hem::
             used.push_back(t.channel());
         }
     // Tracks that come back: to their own channel if it is still theirs or free.
-    for (auto& t : tracks) {
+    for (std::size_t row = 0; row < tracks.size(); ++row) {
+        auto& t = tracks[row];
         if (trackWith(old, t.id())) continue;
         select = rowWith(tracks, t.id());
         const auto c = std::find_if(closing_.begin(), closing_.end(), [&](const Closing& x) { return x.track == t.id(); });
@@ -207,15 +215,19 @@ void SongHistory::applyTracks(EngineGlue& glue, ParamBus& bus, std::vector<hem::
             };
             int ch = t.channel();
             for (int k = 0; !free(ch); ++k) ch = k;
+            // More than 32 tracks: a track that moved up into the mixer while
+            // this one was gone, and now moves out again, hands its channel over.
+            if (ch >= kMixerChannels && row < static_cast<std::size_t>(kMixerChannels))
+                for (std::size_t r = tracks.size() - 1; r >= static_cast<std::size_t>(kMixerChannels); --r)
+                    if (auto& out = tracks[r]; trackWith(old, out.id()) && out.channel() < kMixerChannels) {
+                        shelve(glue, bus, {out.id(), out.channel(), 0, {}, true});
+                        used.push_back(ch);
+                        ch = out.channel();
+                        out.setChannel(used.back());
+                        break;
+                    }
             t.setChannel(ch);
-            // Knobs and plugins first, so the first sound already has them.
-            if (const auto shelf = shelf_.find(t.id()); shelf != shelf_.end() && ch < kMixerChannels) {
-                for (std::size_t f = 0; f < shelf->second.knobs.size(); ++f)
-                    bus.set(mixerParam(ch, static_cast<MixerField>(f)), shelf->second.knobs[f]);
-                glue.channelInserts(ch).put(shelf->second.rack);
-                shelf_.erase(shelf);
-                glue.pullParams(bus);
-            }
+            unshelve(glue, bus, t.id(), ch);   // knobs and plugins first, so the first sound already has them
         }
         used.push_back(t.channel());
     }
@@ -240,6 +252,17 @@ void SongHistory::shelve(EngineGlue& glue, ParamBus& bus, const Closing& c) {
         glue.setChannelClosing(c.channel, EngineGlue::Closing::No);
     }
     glue.timeline().holdChannel(c.channel, false);
+}
+
+// Put a track's knobs and plugins on its mixer channel, if any were kept.
+void SongHistory::unshelve(EngineGlue& glue, ParamBus& bus, std::uint64_t track, int channel) {
+    const auto shelf = shelf_.find(track);
+    if (shelf == shelf_.end() || channel >= kMixerChannels) return;
+    for (std::size_t f = 0; f < shelf->second.knobs.size(); ++f)
+        bus.set(mixerParam(channel, static_cast<MixerField>(f)), shelf->second.knobs[f]);
+    glue.channelInserts(channel).put(shelf->second.rack);
+    shelf_.erase(shelf);
+    glue.pullParams(bus);
 }
 
 void SongHistory::finishClosing(EngineGlue& glue, ParamBus& bus) {
@@ -276,7 +299,10 @@ void SongHistory::update(EngineGlue& glue, ParamBus& bus) {
     auto& tl = glue.timeline();
     for (int r = 0; closing_.empty() && r < std::min(tl.numTracks(), kMixerChannels); ++r) {
         if (tl.track(r).channel() < kMixerChannels) continue;
-        tl.track(r).setChannel(tl.nextChannel());
+        const int ch = tl.nextChannel();
+        if (ch >= kMixerChannels) break;
+        unshelve(glue, bus, tl.track(r).id(), ch);
+        tl.track(r).setChannel(ch);
         tl.rebuildSnapshot();
     }
     glue.publishRows(bus);
@@ -286,7 +312,7 @@ void SongHistory::update(EngineGlue& glue, ParamBus& bus) {
 void SongHistory::dropUnusedShelves() {
     std::erase_if(shelf_, [this](const auto& s) {
         const auto has = [&](const Step& st) { return trackWith(st.tracks, s.first) != nullptr; };
-        return !std::any_of(undo_.begin(), undo_.end(), has) && !std::any_of(redo_.begin(), redo_.end(), has);
+        return !has(now_) && !std::any_of(undo_.begin(), undo_.end(), has) && !std::any_of(redo_.begin(), redo_.end(), has);
     });
 }
 

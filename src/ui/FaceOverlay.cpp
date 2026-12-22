@@ -226,7 +226,7 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
     }
     if (s.moreTracks > 0)
         rd.text(out, "+" + std::to_string(s.moreTracks) + " MORE: WHEEL HERE", kArrTrackHeaders.x + 10,
-                kArrTimeline.y + 40, 10, kAmber, Align::Left, kArrTrackHeaders.w - 16);
+                kArrTimeline.y + 36, 12, kAmber, Align::Left, kArrTrackHeaders.w - 16);
     if (s.tracks.empty())
         rd.text(out, "No tracks yet: IMPORT a WAV, record, or let ACE-Step make one.", L.x + 20, L.y + 20, 14, kDim, Align::Left, L.w - 30);
     if (s.playhead >= 0.0 && s.playhead <= 1.0) {

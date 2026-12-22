@@ -197,7 +197,8 @@ std::string ArrangeEditor::remove(EngineGlue& glue, ParamBus& bus) {
     if (!trackPicked_ || row >= tl.numTracks())
         return "[EDIT] Delete: click a clip or a track name first.";
     const std::string name = tl.track(row).name();
-    glue.history().deleteTrack(glue, bus, row);
+    if (!glue.history().deleteTrack(glue, bus, row))
+        return "[EDIT] A track can't be deleted while recording. Press STOP first.";
     trackPicked_ = false;    // a second press must not take the next track too
     return "[EDIT] Deleted track '" + name + "'. Ctrl+Z brings it back, plugins and knobs too.";
 }

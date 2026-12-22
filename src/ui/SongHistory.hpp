@@ -88,6 +88,8 @@ private:
     void apply(EngineGlue& glue, ParamBus& bus, const Step& s);
     void applyTracks(EngineGlue& glue, ParamBus& bus, std::vector<hem::Track> tracks);
     void shelve(EngineGlue& glue, ParamBus& bus, const Closing& c);
+    void unshelve(EngineGlue& glue, ParamBus& bus, std::uint64_t track, int channel);
+    static bool recording(const EngineGlue& glue) noexcept;
     void dropUnusedShelves();
 
     std::vector<Step>                undo_, redo_;

@@ -367,6 +367,68 @@ void trackGates() {
           "EDIT tracks: mixer strip 2 now shows the track that moved up");
 }
 
+// A take that is being recorded belongs to its armed track: that track must
+// still be there when the take ends.
+void recordingGates() {
+    Desk d;
+    addTone(d, "old", 220.0, 1.0);
+    d.tick();
+    addTone(d, "vocal", 330.0, 1.0);
+    d.tick();
+    d.bus.set(ParamId::Session_SelectedTrack, 1.0f);
+    d.bus.set(ParamId::Track_RecordArm, 1.0f);
+    d.press(ParamId::TransportRecord, freshDir("rec"));
+    d.tick();
+    const bool rec = d.glue.transport().state() == hem::Transport::State::Recording;
+    d.arrange.pickTrack();
+    d.pressDelete();
+    const auto afterDelete = d.said;
+    d.undo();
+    check(rec && d.tracks() == 2 && afterDelete.find("recording") != std::string::npos && d.said.find("recording") != std::string::npos,
+          "TRACKS: no track can be deleted or undone away while recording", afterDelete + " / " + d.said);
+    d.press(ParamId::TransportStop, freshDir("rec"));
+    d.tick();
+    d.undo();
+    check(rec && d.tracks() == 1, "UNDO: works again after STOP", d.song());
+}
+
+// More tracks than the window has rows (6), and than the mixer has channels (32).
+void manyTracksGates() {
+    Desk d;
+    for (int i = 1; i <= 40; ++i) addTone(d, "t" + std::to_string(i), 100.0 + 10.0 * i, 1.0, 0.01);
+    d.tick();
+    const auto distinct = [&] {
+        std::vector<int> ch;
+        for (int r = 0; r < hem::ui::kMixerChannels; ++r) ch.push_back(d.bus.channelOfRow(r));
+        std::sort(ch.begin(), ch.end());
+        return std::adjacent_find(ch.begin(), ch.end()) == ch.end() && ch.front() == 0 && ch.back() == hem::ui::kMixerChannels - 1;
+    };
+    d.face.scrollTracks(100, d.tracks());
+    d.tick();
+    const int seen = d.face.state().firstTrack;
+    d.click(d.x(10000), Desk::y(5));
+    const auto ref = hem::findClip(d.tl(), d.arrange.selectedClip());
+    check(seen == 34 && ref.row == 39, "TRACKS: with 40 tracks the last one can be scrolled to and picked",
+          "first row shown " + std::to_string(seen + 1) + ", picked track " + std::to_string(ref.row + 1));
+
+    d.setKnob(4, MixerField::Fader, 0.33f);
+    d.setKnob(31, MixerField::Fader, 0.66f);
+    const auto before = d.song();
+    const auto id33 = d.tl().track(32).id();
+    d.history().deleteTrack(d.glue, d.bus, 4);
+    d.history().finishClosing(d.glue, d.bus);
+    d.tick();
+    check(distinct() && d.tl().track(31).id() == id33 && d.tl().track(31).channel() < hem::ui::kMixerChannels &&
+              std::fabs(d.knob(30, MixerField::Fader) - 0.66f) < 1e-6f && std::fabs(d.knob(31, MixerField::Fader) - 0.75f) < 1e-6f,
+          "TRACKS: when one of 40 goes, track 33 moves up into the mixer with clean knobs");
+    d.undo();
+    d.tick();
+    check(d.song() == before && distinct() && std::fabs(d.knob(4, MixerField::Fader) - 0.33f) < 1e-6f &&
+              std::fabs(d.knob(31, MixerField::Fader) - 0.66f) < 1e-6f,
+          "UNDO: and back, every knob on its own track",
+          "track 5 fader " + num(d.knob(4, MixerField::Fader)) + ", track 32 fader " + num(d.knob(31, MixerField::Fader)));
+}
+
 void dropGates() {
     const std::string dir = freshDir("drop");
     WavBuffer w;
@@ -548,13 +610,13 @@ void playingGates() {
             Playing p(d);
             p.run(kSr / 2);
             const auto a = static_cast<std::size_t>(p.frames.load());
-            calm = worstJump(p.left, 2400, a - 512);
             did  = e.run(d, static_cast<std::int64_t>(a));
             d.history().capture(d.glue, d.bus);
             p.run(kSr / 2);
             undone = d.history().undo(d.glue, d.bus).starts_with("[UNDO] Undid") && d.clips(0) == 1 && d.at(0).lengthSamples == 960000;
             p.run(kSr / 3);
-            p.finish();
+            p.finish();                              // only now is p.left ours to read
+            calm = worstJump(p.left, 2400, a - 512);
             jump = worstJump(p.left, a > 512 ? a - 512 : 0, p.left.size());
         }
         check(did && undone && calm > 0.0 && jump < 20.0 * calm,
@@ -609,6 +671,8 @@ void runEditGates() {
     trackGates();
     snapGates();
     rollSnapGates();
+    recordingGates();
+    manyTracksGates();
     dropGates();
     saveOpenGates();
     riffGates();
