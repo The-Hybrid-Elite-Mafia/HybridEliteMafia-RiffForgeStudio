@@ -21,7 +21,15 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
+
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 namespace {
 
@@ -56,6 +64,7 @@ public:
     }
 
     tresult PLUGIN_API initialize(FUnknown* context) override {
+        if (refuseToStart()) return kResultFalse;
         const tresult result = AudioEffect::initialize(context);
         if (result != kResultOk) return result;
         addAudioInput(STR16("In"), arrangement());
@@ -165,6 +174,17 @@ public:
 
 private:
     static constexpr int32 kMaxChannels = 2;
+
+    // Stands in for a plugin that will not open a second copy of itself.
+    static bool refuseToStart() {
+#ifdef _WIN32
+        char value[8];
+        return GetEnvironmentVariableA(fx::kRefuseEnv, value, sizeof value) > 0;
+#else
+        const char* value = std::getenv(fx::kRefuseEnv);
+        return value != nullptr && *value != '\0';
+#endif
+    }
 
     static void report(Vst::ProcessData& data, Vst::ParamID id, double value) {
         int32 index = 0;

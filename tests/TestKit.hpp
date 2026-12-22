@@ -29,5 +29,6 @@ void runRiffLabGates();
 void runForgeGates();
 void runPianoRollGates();
 void runSessionGates();
+void runExportGates();
 
 } // namespace hem::test

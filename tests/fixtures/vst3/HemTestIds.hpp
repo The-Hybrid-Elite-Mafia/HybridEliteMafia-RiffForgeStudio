@@ -39,6 +39,9 @@ inline constexpr double        kCtxSamplesScale     = 1099511627776.0;   // 2^40
 
 inline constexpr int kGainLatency = 64;
 
+// While this environment variable is set, HemTestGain refuses to start.
+inline constexpr char kRefuseEnv[] = "HEM_TEST_GAIN_REFUSE";
+
 inline constexpr float gainMultiplier(double normalized) {
     return static_cast<float>(2.0 * normalized);
 }
