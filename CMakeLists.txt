@@ -313,6 +313,15 @@ if(HEM_BUILD_TESTS)
     target_include_directories(real_plugins PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
 
+    # Real mouse and keyboard on the real app window (Windows only). The
+    # Windows workflow runs it and keeps the pictures.
+    if(WIN32)
+        add_executable(real_clicks tests/real_clicks.cpp)
+        target_link_libraries(real_clicks PRIVATE hem_core ole32 shell32 user32 gdi32)
+        target_include_directories(real_clicks PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    endif()
+
     # GPU compositor check (needs a display): draws every tab on the GPU and
     # on the CPU with the same controls and compares them pixel by pixel,
     # then times both paths. Exit 1 if the pictures disagree.

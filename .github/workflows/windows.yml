@@ -142,3 +142,34 @@ jobs:
           name: real-plugins-windows
           path: real-plugins-out/
           if-no-files-found: warn
+      # Real mouse and keyboard on the real app window, with pictures and a
+      # bounce to compare with Audacity. This machine has no graphics card:
+      # the app gets Mesa's free software OpenGL beside it, in a folder of its
+      # own, never in the build that is handed out.
+      - name: Software OpenGL for the click test
+        if: always()
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/25.1.0/mesa3d-25.1.0-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile mesa.7z -MaximumRetryCount 4 -RetryIntervalSec 10
+          $sha = (Get-FileHash mesa.7z -Algorithm SHA256).Hash
+          if ($sha -ne '72c59013473a42c856899de9b41053fe26d43b51e1df06af85b58819e812b8e3') { throw "mesa.7z is not the file that was checked: SHA256 $sha" }
+          Copy-Item -Recurse dist\HybridEliteMafia-RiffForgeStudio click-app
+          7z e mesa.7z -y -oclick-app x64\opengl32.dll x64\libgallium_wgl.dll x64\dxil.dll
+          if ($LASTEXITCODE -ne 0) { throw "7z failed with code $LASTEXITCODE" }
+          Get-ChildItem click-app | ForEach-Object { "  $($_.Name)" }
+      - name: real_clicks
+        if: always()
+        timeout-minutes: 12
+        shell: pwsh
+        run: .\build\real_clicks.exe --app .\click-app\HybridEliteMafia_RiffForgeStudio.exe --out real-clicks-out
+      - name: Upload real click pictures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-clicks-windows
+          path: real-clicks-out/
+          if-no-files-found: warn
