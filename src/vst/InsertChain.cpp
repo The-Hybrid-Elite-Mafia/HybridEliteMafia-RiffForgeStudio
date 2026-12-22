@@ -88,6 +88,18 @@ void InsertChain::clear() {
     if (any) publish();
 }
 
+InsertChain::Rack InsertChain::take() {
+    Rack r = slots_;
+    clear();
+    return r;
+}
+
+void InsertChain::put(const Rack& rack) {
+    clear();
+    slots_ = rack;
+    publish();
+}
+
 bool InsertChain::move(int from, int to) {
     if (!validSlot(from) || !validSlot(to)) return false;
     if (from == to) return true;

@@ -1499,6 +1499,7 @@ int main() {
     hem::test::runExportGates();
     hem::test::runLatencyGates();
     hem::test::runWindowGates();
+    hem::test::runEditGates();
 
     std::printf("---------------------------------------------------------------\n");
     std::printf("Results: %d passed, %d failed\n", g_passes, g_fails);

@@ -19,9 +19,17 @@ AudioIo::AudioIo(double sampleRate, std::size_t blockSize,
       chL_(block_, 0.0f), chR_(block_, 0.0f),
       clickScratch_(block_, 0.0f), monScratch_(block_, 1.0f),
       trkL_(block_, 0.0f), trkR_(block_, 0.0f),
+      oldL_(block_, 0.0f), oldR_(block_, 0.0f),
       revSendL_(block_, 0.0f), revSendR_(block_, 0.0f),
       dlySendL_(block_, 0.0f), dlySendR_(block_, 0.0f),
       capture_(static_cast<int>(sampleRate)) {
+    // 10 ms, easing in and out: no corner that could be heard as a tick.
+    swapCurve_.resize(static_cast<std::size_t>(std::max(1.0, sr_ * 0.010)));
+    for (std::size_t i = 0; i < swapCurve_.size(); ++i) {
+        const double x = std::sin(1.5707963267949 * (static_cast<double>(i) + 1.0) /
+                                  static_cast<double>(swapCurve_.size()));
+        swapCurve_[i] = static_cast<float>(x * x);
+    }
     limiter_.prepare(sr_);
     for (auto& eq : chanEq_) eq.setSampleRate(sr_);
     reverb_.prepare(sr_);
@@ -187,8 +195,30 @@ StepGroove grooveFor(std::int64_t step, double stepSamples,
 
 } // namespace
 
+namespace { const hem::TrackSnap kNoTrack{}; }
+
+const hem::TrackSnap& AudioIo::trackOn(const hem::TimelineSnapshot& s, std::size_t k) noexcept {
+    return k < s.tracks.size() ? s.tracks[k] : kNoTrack;
+}
+
+void AudioIo::takeSong(bool rolling) noexcept {
+    if (was_.get() != nullptr) {
+        if (swapPos_ < swapCurve_.size()) return;
+        was_ = {};
+    }
+    auto latest = glue_.timeline().acquireSnapshot();
+    if (latest.get() == song_.get()) return;
+    if (rolling && song_.get() != nullptr) {
+        was_     = std::move(song_);
+        swapPos_ = 0;
+    }
+    song_ = std::move(latest);
+}
+
 int AudioIo::buildTrackMix(const hem::TimelineSnapshot& snap) noexcept {
-    const int n = std::min(static_cast<int>(snap.tracks.size()), kMixTracks);
+    // A track deleted a moment ago still fades out on its channel.
+    const std::size_t channels = std::max(snap.tracks.size(), was_.get() ? was_->tracks.size() : 0);
+    const int n = std::min(static_cast<int>(channels), kMixTracks);
 
     // A strip solo, or a track's own solo, silences everything else that
     // is not soloed: other tracks and the beat bus.
@@ -199,7 +229,8 @@ int AudioIo::buildTrackMix(const hem::TimelineSnapshot& snap) noexcept {
     anySolo_ = anySolo;
 
     for (int i = 0; i < n; ++i) {
-        const auto& tr = snap.tracks[static_cast<std::size_t>(i)];
+        const auto& now = trackOn(snap, static_cast<std::size_t>(i));
+        const auto& tr  = (!now.used && was_.get()) ? trackOn(*was_, static_cast<std::size_t>(i)) : now;
         const hem::ui::EngineGlue::StripParams st =
             (i < hem::ui::kMixerChannels) ? glue_.strip(i)
                                           : hem::ui::EngineGlue::StripParams{};
@@ -254,9 +285,11 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
     const auto quiet = static_cast<std::size_t>(
         std::clamp<std::int64_t>(mixFrom_ - here, 0, static_cast<std::int64_t>(n)));
 
-    const int nt = std::min(mixed, static_cast<int>(snap.tracks.size()));
-    for (int i = 0; i < nt; ++i) {
+    for (int i = 0; i < mixed; ++i) {
         const auto k = static_cast<std::size_t>(i);
+        const hem::TrackSnap& track = trackOn(snap, k);
+        const bool blending = was_.get() != nullptr && swapPos_ < swapCurve_.size() &&
+                              trackOn(*was_, k).clipsId != track.clipsId;
         const hem::TrackMix& m = trackMix_[k];
         const float sa0 = prevAuxA_[k], sa1 = auxA_[k];
         const float sb0 = prevAuxB_[k], sb1 = auxB_[k];
@@ -279,8 +312,19 @@ void AudioIo::renderTracks(const hem::TimelineSnapshot& snap, int mixed,
             float* const pR = trkR_.data() + at;
             // 1. Dry clips of this track (clip gain only) into planar scratch.
             if (p.playing) {
-                hem::Timeline::renderTrackPlanar(snap.tracks[k], p.songPos,
+                hem::Timeline::renderTrackPlanar(track, p.songPos,
                                                  static_cast<int>(p.frames), pL, pR);
+                if (blending) {
+                    hem::Timeline::renderTrackPlanar(trackOn(*was_, k), p.songPos, static_cast<int>(p.frames),
+                                                     oldL_.data() + at, oldR_.data() + at);
+                    for (std::size_t s = 0; s < p.frames; ++s) {
+                        const std::size_t f = swapPos_ + at + s;
+                        if (f >= swapCurve_.size()) break;
+                        const float g = swapCurve_[f];
+                        pL[s] = oldL_[at + s] + (pL[s] - oldL_[at + s]) * g;
+                        pR[s] = oldR_[at + s] + (pR[s] - oldR_[at + s]) * g;
+                    }
+                }
             } else {
                 std::fill(pL, pL + p.frames, 0.0f);
                 std::fill(pR, pR + p.frames, 0.0f);
@@ -468,6 +512,8 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     if (!rolling && fadeGain_ <= 0.0f && !kbActive) {
         if (runStart_ != kNoRun) endRun();
         wasRolling_ = false;
+        song_ = {};   // nothing to blend from when PLAY comes
+        was_  = {};
         std::fill(outInterleaved, outInterleaved + 2 * n, 0.0f);
         // Let the end of the fade play out of the master plugins' and the
         // limiter's delay lines.
@@ -519,10 +565,11 @@ void AudioIo::renderChunk(const float* inInterleaved, float* outInterleaved,
     float* const tlBuf = tlScratch_.data();
     bool beatSoloedOut = false;
     {
-        const auto tlPin = glue_.timeline().acquireSnapshot();
-        const int mixed = buildTrackMix(*tlPin);
-        renderTracks(*tlPin, mixed, n, tinfo);
-        bool anySolo = tlPin->anySolo;
+        takeSong(rolling);
+        const int mixed = buildTrackMix(*song_);
+        renderTracks(*song_, mixed, n, tinfo);
+        swapPos_ = std::min(swapPos_ + n, swapCurve_.size());
+        bool anySolo = song_->anySolo;
         for (int i = 0; i < hem::ui::kMixerChannels && !anySolo; ++i)
             anySolo = glue_.strip(i).solo;
         beatSoloedOut = anySolo && !glue_.strip(hem::ui::kMixerStripBeatBus).solo;

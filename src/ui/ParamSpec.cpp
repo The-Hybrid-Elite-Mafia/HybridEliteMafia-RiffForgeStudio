@@ -95,6 +95,7 @@ ParamSpec paramSpec(ParamId p) noexcept {
         case ParamId::SessionKey:             return stepped(0.0f, 23.0f, 14.0f, 1.0f);
         // 0 bar, 1 = 1/4, 2 = 1/8, 3 = 1/16, 4 = triplet
         case ParamId::SessionGrid:            return stepped(0.0f, 4.0f, 3.0f, 1.0f);
+        case ParamId::SessionSnap:            return toggle(true);
         case ParamId::Session_SelectedTrack:
             return stepped(0.0f, static_cast<float>(kMixerChannels - 1), 0.0f, 1.0f);
 
@@ -255,6 +256,7 @@ ParamMeta paramMeta(ParamId p) noexcept {
         case ParamId::SessionBpm:            return m("BPM", "session");
         case ParamId::SessionKey:            return m("key 0-11 major, 12-23 minor", "session");
         case ParamId::SessionGrid:           return m("grid choice", "session");
+        case ParamId::SessionSnap:           return m("on/off", "session");
         case ParamId::Session_SelectedTrack: return m("track index", "session");
         case ParamId::FileNew: case ParamId::FileOpen: case ParamId::FileSave:
         case ParamId::FileImportStems: case ParamId::FileBounceMaster: case ParamId::FileExportStems:

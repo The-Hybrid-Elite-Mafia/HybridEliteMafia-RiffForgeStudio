@@ -758,3 +758,7 @@ void EngineGlue::syncKeyboard(ParamBus& bus) {
 }
 
 } // namespace hem::ui
+namespace hem::ui {
+void EngineGlue::publishRows(ParamBus&) const {}
+void EngineGlue::setChannelClosing(int, Closing) noexcept {}
+}

@@ -34,9 +34,17 @@ struct FaceState {
     std::array<float, kMixerStrips> strip{};
 
     // Tab 1
-    struct Clip { double start = 0.0, end = 0.0; std::vector<float> peaks; };   // start/end: 0..1 of the view
+    struct Clip {
+        double start = 0.0, end = 0.0;     // 0..1 of the view, cut to it
+        std::vector<float> peaks;
+        std::uint64_t id = 0;
+        double fadeIn = 0.0, fadeOut = 0.0;            // lengths, in views
+        bool   headInView = true, tailInView = true;   // its real start / end can be seen
+    };
     struct TrackRow { std::string name; std::vector<Clip> clips; };
     std::vector<TrackRow> tracks;
+    int    firstTrack = 0;             // first row shown (wheel over the names)
+    std::uint64_t selectedClip = 0;    // drawn with its grips
     int    selectedTrack = 0;
     double playhead = -1.0;            // 0..1 of the view, < 0 = hidden
     int    viewBars = 13;              // bars shown across the lanes
@@ -93,6 +101,7 @@ int  trackRowHit(int x, int y) noexcept;
 int  browserRowHit(int x, int y) noexcept;
 // How many list rows fit in the browser.
 int  browserVisibleRows() noexcept;
+bool snapHit(Tab current, int x, int y) noexcept;   // the SNAP readout: click = on/off
 int  bankArrowHit(int x, int y) noexcept;       // -1 none, 0 left, 1 right
 bool audioPanelHit(Tab current, int x, int y) noexcept;
 int  zoomButtonHit(int x, int y) noexcept;      // Arrange: -1 none, 0 zoom out, 1 zoom in

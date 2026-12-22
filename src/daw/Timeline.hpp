@@ -17,6 +17,8 @@ struct SourceBuffer {
     int                               sampleRate   = 0;
     int                               numChannels  = 0;
     std::vector<std::vector<float>>   channels;    // [ch][frame]
+    // Set when this is Riff Lab's repair of a recording: that recording.
+    std::shared_ptr<SourceBuffer>     repairedFrom;
 
     std::int64_t frames() const noexcept {
         return channels.empty()
@@ -28,6 +30,19 @@ struct SourceBuffer {
 struct ClipOnTimeline {
     std::shared_ptr<SourceBuffer> source;
     AudioClip                      clip;
+    std::uint64_t                  id = 0;      // stays with the clip through every edit and undo
+
+    // Riff Lab swaps the sound under a clip. Which part of the original
+    // recording this clip plays, and the trim that part became in the sound
+    // it has now: untouched trims go back sample for sample.
+    struct RiffFit {
+        std::int64_t origOffset = 0, origLength = -1;   // -1: never swapped
+        std::int64_t offset = 0, length = 0;
+    } fit;
+
+    // Set in published snapshots only: a clip cut in the middle of a sound
+    // starts and stops with a ramp this long (frames) instead of a click.
+    int softIn = 0, softOut = 0;
 };
 
 class Track {
@@ -37,6 +52,13 @@ public:
 
     const std::string& name() const noexcept { return name_; }
     void setName(std::string n)              { name_ = std::move(n); }
+
+    // Stays with the track through every edit and undo.
+    std::uint64_t id() const noexcept { return id_; }
+    // The mixer channel it plays through (0..). Deleting a track above it
+    // changes the track's row, never its channel.
+    int  channel() const noexcept     { return channel_; }
+    void setChannel(int c) noexcept   { channel_ = c; }
 
     float gain()    const noexcept { return gain_;   }
     float pan()     const noexcept { return pan_;    }
@@ -56,7 +78,10 @@ public:
                  std::string name = "clip");
 
 private:
+    friend class Timeline;
     std::string                 name_{};
+    std::uint64_t               id_      = 0;
+    int                         channel_ = 0;
     float                       gain_  = 1.0f;
     float                       pan_   = 0.0f;
     bool                        mute_  = false;
@@ -67,6 +92,8 @@ private:
 
 // Immutable per-track view that renderBlock reads.
 struct TrackSnap {
+    bool                        used    = false;   // false: no track plays on this channel
+    std::uint64_t               clipsId = 0;       // same number = exactly the same clips
     float                       gain = 1.0f;
     float                       pan  = 0.0f;
     bool                        mute = false;
@@ -78,7 +105,7 @@ struct TrackSnap {
 struct TimelineSnapshot {
     int                    sampleRate = 48000;
     bool                   anySolo    = false;
-    std::vector<TrackSnap> tracks;
+    std::vector<TrackSnap> tracks;     // by mixer channel
 };
 
 // Per-track output gains for one block, worked out by the mixer: left and
@@ -139,6 +166,24 @@ public:
     // Remove every track and clip.
     void clear();
 
+    // All the tracks at once, in row order (undo keeps copies of these).
+    const std::vector<Track>& tracks() const noexcept { return tracks_; }
+    void setTracks(std::vector<Track> tracks);
+    // Take a track off the timeline. The tracks below move up a row.
+    bool removeTrack(int idx);
+
+    // The mixer channels of the first `rows` rows: the tracks' own, then the
+    // free channels in order for the rows without a track.
+    std::vector<int> channelOrder(int rows) const;
+    // The row of the track on a mixer channel, -1 if none plays there.
+    int rowOfChannel(int channel) const noexcept;
+    // Keep a free channel from being handed to a new track (a deleted track
+    // is still ringing out on it).
+    void holdChannel(int channel, bool hold) noexcept;
+    bool channelHeld(int channel) const noexcept;
+    // The channel the next new track gets.
+    int nextChannel() const;
+
     // Replace this timeline's tracks with a copy of `other`'s (audio
     // sources are shared, not duplicated). Must run on the thread that
     // edits `other`.
@@ -188,6 +233,7 @@ public:
 private:
     int                            sampleRate_;
     std::vector<Track>             tracks_;
+    std::vector<int>               heldChannels_;
     SnapshotCell<TimelineSnapshot> cell_;
 };
 

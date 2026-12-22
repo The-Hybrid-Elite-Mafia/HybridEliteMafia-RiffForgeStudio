@@ -471,6 +471,8 @@ int trackRowHit(int x, int y) noexcept {
     return (y - h.y) / (h.h / layout::kArrTrackRows);
 }
 
+bool snapHit(Tab, int, int) noexcept { return false; }
+
 int bankArrowHit(int x, int y) noexcept {
     if (y < 270 || y > 307) return -1;
     if (x >= 1165 && x < 1205) return 0;

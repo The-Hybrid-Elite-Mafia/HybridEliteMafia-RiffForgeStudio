@@ -152,6 +152,12 @@ private:
     // Work out this chunk's per-track gains and send levels from the
     // snapshot and the mixer strips; returns how many tracks it filled.
     int  buildTrackMix(const hem::TimelineSnapshot& snap) noexcept;
+    // Take over the song as last edited. If it changed while playing, the
+    // tracks whose clips changed blend from the old clips into the new ones
+    // (swapPos_ of swapLen_ frames done); a further edit waits for the end.
+    void takeSong(bool rolling) noexcept;
+    // The clips on mixer channel `k`; none when no track plays there.
+    static const hem::TrackSnap& trackOn(const hem::TimelineSnapshot& s, std::size_t k) noexcept;
     // Per-channel mixer render: for each track, dry clips -> 4-band EQ ->
     // per-channel VST3 inserts -> fader/pan -> Sends A/B, summed into
     // tlScratch_ (interleaved), then the reverb and delay return buses
@@ -175,7 +181,7 @@ private:
     std::vector<float>     chL_, chR_, clickScratch_, monScratch_;
     // Per-track dry scratch and the two send-bus accumulators (Send A ->
     // reverb, Send B -> delay). Planar, sized block_, allocated once.
-    std::vector<float>     trkL_, trkR_;
+    std::vector<float>     trkL_, trkR_, oldL_, oldR_;
     std::vector<float>     revSendL_, revSendR_, dlySendL_, dlySendR_;
 
     // Per-channel 4-band EQ (one per mixer channel) and the two return
@@ -184,6 +190,12 @@ private:
     std::array<hem::dsp::ChannelEq, hem::ui::kMixerChannels> chanEq_{};
     hem::dsp::Reverb       reverb_{};
     hem::dsp::DelayReturn  delay_{};
+
+    // The song being played, the one it was before the edit now blending in
+    // (empty otherwise), and the blend: 0..1 for each of its frames.
+    hem::Timeline::SnapshotPin song_, was_;
+    std::vector<float>     swapCurve_;
+    std::size_t            swapPos_ = 0;
 
     // Mixer gains: the value reached at the end of the previous chunk, so
     // each chunk ramps from there to the new target (no zipper noise).

@@ -61,7 +61,8 @@ enum class ParamId : int {
     SessionBpm = 7,
     SessionKey = 8,
     SessionGrid = 9,
-    Session_SelectedTrack = 10,   // which track the Tab 1 inspector shows
+    Session_SelectedTrack = 10,   // which track (row) the Tab 1 inspector shows
+    SessionSnap = 11,             // clip edits land on the grid
 
     // Project file actions
     FileNew  = 20,

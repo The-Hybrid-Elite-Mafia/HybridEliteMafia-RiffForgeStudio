@@ -364,6 +364,10 @@ std::string commitLiveTake(hem::ui::EngineGlue& glue, const hem::ui::ParamBus& b
     return buf;
 }
 
+std::string dropFiles(hem::ui::EngineGlue&, hem::ui::ParamBus&, const std::vector<std::string>&, int, std::int64_t) {
+    return {};
+}
+
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                                  hem::ui::ParamBus&   bus,
                                  const std::string&   projectDir) {

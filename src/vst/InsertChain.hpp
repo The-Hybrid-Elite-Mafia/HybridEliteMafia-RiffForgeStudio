@@ -61,6 +61,12 @@ public:
     // slots in between shift by one to make room.
     bool move(int from, int to);
 
+    // Take all the plugins out of the rack, alive and with their settings,
+    // or put such a set back (replacing what is there). Editors close.
+    using Rack = std::array<std::shared_ptr<Vst3Plugin>, kSlotCount>;
+    Rack take();
+    void put(const Rack& rack);
+
     // Something in a copied rack that is not as it was in the original.
     struct CopyProblem {
         int         slot = 0;           // 0..5

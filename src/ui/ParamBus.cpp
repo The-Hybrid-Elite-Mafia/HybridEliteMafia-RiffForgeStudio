@@ -6,6 +6,7 @@
 namespace hem::ui {
 
 ParamBus::ParamBus() noexcept {
+    for (int r = 0; r < kMixerChannels; ++r) setRowChannel(r, r);
     resetToDefaults();
 }
 
@@ -19,10 +20,21 @@ std::size_t ParamBus::index(ParamId p) noexcept {
 
 ParamId ParamBus::target(ParamId p) const noexcept {
     if (p != ParamId::Track_RecordArm) return p;
-    const float sel = values_[index(ParamId::Session_SelectedTrack)]
-                          .load(std::memory_order_acquire);
-    const int track = std::clamp(static_cast<int>(std::lround(sel)), 0, kMixerChannels - 1);
-    return mixerParam(track, MixerField::RecArm);
+    return mixerParam(selectedChannel(), MixerField::RecArm);
+}
+
+void ParamBus::setRowChannel(int row, int channel) noexcept {
+    if (row >= 0 && row < kMixerChannels && channel >= 0 && channel < kMixerChannels)
+        rowChannel_[row].store(channel, std::memory_order_release);
+}
+
+int ParamBus::channelOfRow(int row) const noexcept {
+    return rowChannel_[std::clamp(row, 0, kMixerChannels - 1)].load(std::memory_order_acquire);
+}
+
+int ParamBus::selectedChannel() const noexcept {
+    return channelOfRow(static_cast<int>(std::lround(
+        values_[index(ParamId::Session_SelectedTrack)].load(std::memory_order_acquire))));
 }
 
 void ParamBus::set(ParamId p, float value) noexcept {
@@ -52,8 +64,8 @@ bool ParamBus::consume(ParamId p) noexcept {
 }
 
 int ParamBus::firstArmedTrack() const noexcept {
-    for (int ch = 0; ch < kMixerChannels; ++ch)
-        if (get(mixerParam(ch, MixerField::RecArm)) >= 0.5f) return ch;
+    for (int row = 0; row < kMixerChannels; ++row)
+        if (get(mixerParam(channelOfRow(row), MixerField::RecArm)) >= 0.5f) return row;
     return -1;
 }
 

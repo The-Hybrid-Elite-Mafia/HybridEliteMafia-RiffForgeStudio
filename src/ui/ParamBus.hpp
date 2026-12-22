@@ -36,7 +36,14 @@ public:
     // ParamId's actual enum size.
     static constexpr std::size_t kNumSlots = 2048;
 
-    // First record-armed timeline track (mixer strip), or -1 if none.
+    // Which mixer channel each of the first 32 track rows plays through. The
+    // knobs of a channel are its own; the rows only say which one a mixer
+    // strip or the Track Inspector shows. Set by the engine glue.
+    void   setRowChannel(int row, int channel) noexcept;
+    int    channelOfRow(int row) const noexcept;
+    int    selectedChannel() const noexcept;   // of Session_SelectedTrack
+
+    // First record-armed track (row), or -1 if none.
     int    firstArmedTrack() const noexcept;
 
 private:
@@ -44,6 +51,7 @@ private:
     ParamId target(ParamId p) const noexcept;
     static std::size_t index(ParamId p) noexcept;
     std::atomic<float> values_[kNumSlots];
+    std::atomic<int>   rowChannel_[kMixerChannels];
 };
 
 } // namespace hem::ui

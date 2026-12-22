@@ -73,6 +73,12 @@ std::string aceRequestSummary(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus)
 std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                          const std::string& projectDir);
 
+// Files dropped on the window. Sound files: the first goes onto track `row`
+// at song sample `start`, the others onto new tracks at the same place; with
+// no such track every file gets a new one. MIDI files go to the piano roll.
+std::string dropFiles(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
+                      const std::vector<std::string>& files, int row, std::int64_t start);
+
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
                                  hem::ui::ParamBus&   bus,
                                  const std::string&   projectDir);

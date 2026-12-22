@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include "ui/ParamBus.hpp"
+#include "ui/SongHistory.hpp"
 #include "daw/Timeline.hpp"
 #include "daw/RiffLab.hpp"
 #include "dsp/RiffRepair.hpp"
@@ -224,6 +225,20 @@ public:
         float auxA  = 0.0f;   // Send A (reverb) level 0..1
         float auxB  = 0.0f;   // Send B (delay)  level 0..1
     };
+    // ---- Song editing (UI thread) ------------------------------------------
+    // Undo, redo and deleting tracks.
+    SongHistory&       history()       noexcept { return history_; }
+    const SongHistory& history() const noexcept { return history_; }
+    // Tell the controls which mixer channel each track row plays through.
+    void publishRows(ParamBus& bus) const;
+    // A deleted track's channel. Leaving: its solo no longer counts. Silent:
+    // muted, so its plugins can be taken out.
+    enum class Closing : int { No = 0, Leaving, Silent };
+    void setChannelClosing(int channel, Closing c) noexcept;
+    // Frames the audio thread has rendered.
+    std::uint64_t framesRendered() const noexcept { return framesRendered_.load(std::memory_order_acquire); }
+    void noteFramesRendered(std::size_t n) noexcept { framesRendered_.fetch_add(n, std::memory_order_release); }
+
     // Audio thread: strip 0..kMixerStrips-1 (see ControlManifest.hpp).
     StripParams strip(int s) const noexcept;
     // Offline renders: override one strip's solo after pullParams().
@@ -299,6 +314,9 @@ private:
     hem::dsp::KeyboardSynth                 rollSynth_;
     hem::instruments::ForgedPlayer          rollForged_;
     hem::RiffLab                 riffLab_;
+    SongHistory                  history_;
+    std::array<std::atomic<int>, kMixerChannels> closing_{};
+    std::atomic<std::uint64_t>   framesRendered_{0};
     std::string                  status_;
 
     struct StripAtomics {
