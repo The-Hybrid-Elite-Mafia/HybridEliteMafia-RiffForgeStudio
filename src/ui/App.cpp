@@ -26,6 +26,7 @@
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
 #include <imgui_impl_opengl3.h>
+#include <imgui_internal.h>
 
 #ifdef _WIN32
 #  include <windows.h>
@@ -38,8 +39,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <future>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -93,14 +96,26 @@ struct App::Impl {
     // Files let go over the window, and where (window coordinates).
     std::vector<std::string>    dropped;
     double                      dropX = 0.0, dropY = 0.0;
-    // Keys pressed since the last full frame.
-    struct Keys { bool undo = false, redo = false, split = false, remove = false; } keys;
     // Typing a new name for a track (double-click on its name).
     std::uint64_t               renaming = 0;   // the track, 0 = nobody
     bool                        renameFocus = false;
     char                        renameBuf[128] = {};
     int                         clickedRow = -1;
-    std::chrono::steady_clock::time_point clickedAt{};
+    double                      clickedAt  = 0.0;
+    // Editing keys, presses and releases not acted on yet, in the order they
+    // came, each with its own place and time, and where the mouse is (window
+    // coordinates). Looking only once per picture would move a press to
+    // wherever the mouse has got to by then, and lose a quick click.
+    struct Input {
+        enum Kind { None, Left, Right, Undo, Redo, Split, Delete } kind = None;
+        bool   down = false, onPopup = false;
+        double x = 0.0, y = 0.0, at = 0.0;
+    };
+    std::deque<Input>           inputs;
+    std::deque<double>          pressedAt;     // when the left presses still to come were made, in seconds
+    bool                        buttonDown[2] = {false, false};
+    double                      mouseX = 0.0, mouseY = 0.0;
+    double                      lastInputAt = 0.0;   // the last frame that took input, in seconds
     bool                        prevMouseDown = false;
     bool                        prevRightDown = false;
     double                      scrollNotches = 0.0;   // from the GLFW scroll callback
@@ -194,12 +209,26 @@ bool App::init() {
     if (!impl_->window) { glfwTerminate(); return false; }
     glfwMakeContextCurrent(impl_->window);
     glfwSwapInterval(1);
-    // A quick tap (press and release between two frames) still counts as a
-    // click: GLFW keeps the press until the next poll reads it.
-    glfwSetInputMode(impl_->window, GLFW_STICKY_MOUSE_BUTTONS, GLFW_TRUE);
 
-    // Installed before ImGui's backend, which chains to it.
+    // Installed before ImGui's backend, which chains to them.
     glfwSetWindowUserPointer(impl_->window, impl_.get());
+    glfwSetMouseButtonCallback(impl_->window, [](GLFWwindow* w, int button, int action, int) {
+        auto* self = static_cast<Impl*>(glfwGetWindowUserPointer(w));
+#ifdef _WIN32
+        // The button's own place: the last mouse move can still be on its way.
+        const DWORD at = GetMessagePos();
+        POINT p{static_cast<short>(LOWORD(at)), static_cast<short>(HIWORD(at))};
+        if (ScreenToClient(glfwGetWin32Window(w), &p))
+            ImGui::GetIO().AddMousePosEvent(static_cast<float>(p.x), static_cast<float>(p.y));
+#endif
+        if (!self || button != GLFW_MOUSE_BUTTON_LEFT || action != GLFW_PRESS) return;
+#ifdef _WIN32
+        // When it was pressed, not when we got to it.
+        self->pressedAt.push_back(static_cast<double>(static_cast<DWORD>(GetMessageTime())) / 1000.0);
+#else
+        self->pressedAt.push_back(glfwGetTime());
+#endif
+    });
     glfwSetDropCallback(impl_->window, [](GLFWwindow* w, int count, const char** paths) {
         if (auto* self = static_cast<Impl*>(glfwGetWindowUserPointer(w))) {
             self->dropped.insert(self->dropped.end(), paths, paths + count);   // UTF-8, handled in frame()
@@ -661,24 +690,83 @@ void App::frame(bool pictureOnly) {
     impl_->buildMsAvg = impl_->buildMsAvg * 0.95 + buildMs * 0.05;
     if (frameMs > 0.0) impl_->frameMsAvg = impl_->frameMsAvg * 0.95 + frameMs * 0.05;
 
-    // Mouse input -> HitTest -> ParamBus
-    double mx, my;
-    glfwGetCursorPos(impl_->window, &mx, &my);
     int winW, winH;
     glfwGetFramebufferSize(impl_->window, &winW, &winH);
+
+    // ImGui keeps every mouse move, press, key and letter in the order they
+    // came and hands them out a step per frame, however slow the frames are.
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    // Pop-up text follows the window size like the faceplate does.
+    ImGui::GetIO().FontGlobalScale =
+        std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
+    // A frame that only draws leaves all of it for the next full one.
+    auto& waiting = ImGui::GetCurrentContext()->InputEventsQueue;
+    ImVector<ImGuiInputEvent> later;
+    if (pictureOnly) later.swap(waiting);
+    ImGui::NewFrame();
+    if (pictureOnly) {
+        later.swap(waiting);
+    } else {
+        using In = Impl::Input;
+        const auto&  io        = ImGui::GetIO();
+        const double sinceLast = glfwGetTime() - std::exchange(impl_->lastInputAt, glfwGetTime());
+        if (ImGui::IsMousePosValid()) {
+            impl_->mouseX = static_cast<double>(io.MousePos.x);
+            impl_->mouseY = static_cast<double>(io.MousePos.y);
+        }
+        const auto add = [&](In::Kind kind, bool down, double at) {
+            impl_->inputs.push_back({kind, down, io.WantCaptureMouse, impl_->mouseX, impl_->mouseY, at});
+        };
+        // Editing keys, unless something is being typed.
+        if (!io.WantTextInput && impl_->renaming == 0 && !io.KeyAlt) {
+            // Holding the key repeats, but not on a slow picture: there a tap
+            // lasts as long as a hold, and would undo twice.
+            const bool repeat = sinceLast < 0.1;
+            const bool z = ImGui::IsKeyPressed(ImGuiKey_Z, repeat), y = ImGui::IsKeyPressed(ImGuiKey_Y, repeat);
+            if (io.KeyCtrl) {
+                if (z && !io.KeyShift)       add(In::Undo, true, 0.0);
+                if (y || (z && io.KeyShift)) add(In::Redo, true, 0.0);
+            } else {
+                if (ImGui::IsKeyPressed(ImGuiKey_S, false))      add(In::Split, true, 0.0);
+                if (ImGui::IsKeyPressed(ImGuiKey_Delete, false)) add(In::Delete, true, 0.0);
+            }
+        }
+        for (int b = 0; b < 2; ++b) {
+            const bool now = io.MouseDown[b];
+            if (now == impl_->buttonDown[b]) continue;
+            impl_->buttonDown[b] = now;
+            double at = std::numeric_limits<double>::quiet_NaN();
+            if (b == 0 && now && !impl_->pressedAt.empty()) {
+                at = impl_->pressedAt.front();
+                impl_->pressedAt.pop_front();
+            }
+            add(b == 0 ? In::Left : In::Right, now, at);
+        }
+        if (waiting.empty()) impl_->pressedAt.clear();
+    }
+
+    // Mouse input -> HitTest -> ParamBus
     // The cursor is in window coordinates (not framebuffer pixels, which
     // differ on a scaled display): map through the window size.
     int scrW = 0, scrH = 0;
     glfwGetWindowSize(impl_->window, &scrW, &scrH);
-    const double cx = mx * static_cast<double>(hem::ui::kCanvasWidth) /
-                       static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
-    const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
-                       static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
     if (!pictureOnly) {
-        // Asking takes a quick click off GLFW's hands, so only frames that
-        // act on clicks may ask.
-        bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        // One key, press or release per frame: a click is down and then up,
+        // and what it did is on the screen before the next one lands.
+        using In = Impl::Input;
+        const bool   acting = !impl_->inputs.empty();
+        const auto   input  = acting ? impl_->inputs.front() : In{};
+        if (acting) impl_->inputs.pop_front();
+        const double cx = (acting ? input.x : impl_->mouseX) * static_cast<double>(hem::ui::kCanvasWidth) /
+                          static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
+        const double cy = (acting ? input.y : impl_->mouseY) * static_cast<double>(hem::ui::kCanvasHeight) /
+                          static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
+        // A click on one of the app's pop-up windows (plugin list, audio
+        // device) is not a click on the faceplate underneath.
+        const bool   pressed = input.down && !input.onPopup;
+        const bool   down    = input.kind == In::Left  ? pressed : impl_->prevMouseDown;
+        const bool   rdown   = input.kind == In::Right ? pressed : impl_->prevRightDown;
         const bool onArrange = impl_->currentTab == hem::ui::Tab::ArrangeRiffLab;
         // Files dropped from Explorer.
         if (!impl_->dropped.empty()) {
@@ -691,25 +779,19 @@ void App::frame(bool pictureOnly) {
                                                              impl_->dropX * toX, impl_->dropY * toY);
             impl_->statusLine = hem::project::dropFiles(*impl_->glue, impl_->bus, files, spot.row, spot.start);
         }
-        if (const auto keys = std::exchange(impl_->keys, {}); !down && !impl_->prevMouseDown) {
+        if (!impl_->prevMouseDown) {   // not during a drag
             auto& glue = *impl_->glue;
             std::string st;
-            if (keys.undo)  st = glue.history().undo(glue, impl_->bus);
-            if (keys.redo)  st = glue.history().redo(glue, impl_->bus);
-            if (keys.split && onArrange)
+            if (input.kind == In::Undo) st = glue.history().undo(glue, impl_->bus);
+            if (input.kind == In::Redo) st = glue.history().redo(glue, impl_->bus);
+            if (input.kind == In::Split && onArrange)
                 st = impl_->glue->arrange().split(glue, impl_->bus, impl_->face.state(), cx, cy);
-            if (keys.remove && onArrange) st = impl_->glue->arrange().remove(glue, impl_->bus);
+            if (input.kind == In::Delete && onArrange) st = impl_->glue->arrange().remove(glue, impl_->bus);
             if (!st.empty()) impl_->statusLine = std::move(st);
         }
         hem::ui::PointerMods mods;
         mods.fine = glfwGetKey(impl_->window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                     glfwGetKey(impl_->window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
-        // A click on one of the app's pop-up windows (plugin list, audio
-        // device) is not a click on the faceplate underneath.
-        if (ImGui::GetCurrentContext() && ImGui::GetIO().WantCaptureMouse && !impl_->prevMouseDown) {
-            down = false;
-            rdown = false;
-        }
         const bool onRoll = impl_->currentTab == hem::ui::Tab::BeatPianoRoll &&
                             hem::ui::PianoRollEditor::inGrid(cx, cy);
         // Right-click on a full VST3 slot removes its plugin.
@@ -770,8 +852,7 @@ void App::frame(bool pictureOnly) {
                                    static_cast<float>(std::min(row, hem::ui::kMixerChannels - 1)));
                     impl_->glue->arrange().pickTrack();
                     // Twice in a row on one name: type a new one.
-                    const auto now = std::chrono::steady_clock::now();
-                    if (row == impl_->clickedRow && now - impl_->clickedAt < std::chrono::milliseconds(500)) {
+                    if (row == impl_->clickedRow && std::abs(input.at - impl_->clickedAt) < 0.5) {
                         const auto& track = impl_->glue->timeline().track(row);
                         impl_->renaming    = track.id();
                         impl_->renameFocus = true;
@@ -779,7 +860,7 @@ void App::frame(bool pictureOnly) {
                         impl_->clickedRow  = -1;
                     } else {
                         impl_->clickedRow = row;
-                        impl_->clickedAt  = now;
+                        impl_->clickedAt  = input.at;
                     }
                 }
             } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::zoomButtonHit(ix, iy) >= 0) {
@@ -819,18 +900,23 @@ void App::frame(bool pictureOnly) {
             impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
             if (impl_->rollDrag) impl_->glue->history().beginDrag();   // the whole stroke is one undo step
             impl_->clipDrag = onArrange && impl_->glue->arrange().press(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
+            impl_->glue->pressedAt(input.at);
             if (!impl_->rollDrag && !impl_->clipDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
         } else if (down) {
             if (impl_->rollDrag)      impl_->roll.move(*impl_->glue, cx, cy);
             else if (impl_->clipDrag) impl_->glue->arrange().move(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
             else                      impl_->input.move(cx, cy, mods);
         } else if (impl_->prevMouseDown) {
+            // To where it was let go, then let go.
             if (impl_->rollDrag) {
+                impl_->roll.move(*impl_->glue, cx, cy);
                 impl_->roll.release();
                 impl_->glue->history().endDrag();
             } else if (impl_->clipDrag) {
+                impl_->glue->arrange().move(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
                 impl_->glue->arrange().release(*impl_->glue, impl_->bus);
             } else {
+                impl_->input.move(cx, cy, mods);
                 impl_->input.release();
             }
             impl_->rollDrag = impl_->clipDrag = false;
@@ -876,28 +962,8 @@ void App::frame(bool pictureOnly) {
         impl_->prevRightDown  = rdown;
     }   // !pictureOnly
 
-    // Draw: ImGui frame with the texture stretched over the viewport,
-    // plus a thin status strip overlay.
-    ImGui_ImplOpenGL3_NewFrame();
-    ImGui_ImplGlfw_NewFrame();
-    // Pop-up text follows the window size like the faceplate does.
-    ImGui::GetIO().FontGlobalScale =
-        std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
-    ImGui::NewFrame();
-
-    // Editing keys, unless something is being typed.
-    if (const auto& io = ImGui::GetIO(); !io.WantTextInput) {
-        auto& k = impl_->keys;
-        const bool z = ImGui::IsKeyPressed(ImGuiKey_Z, true), y = ImGui::IsKeyPressed(ImGuiKey_Y, true);
-        if (io.KeyCtrl && !io.KeyAlt) {
-            k.undo = k.undo || (z && !io.KeyShift);
-            k.redo = k.redo || y || (z && io.KeyShift);
-        } else if (!io.KeyAlt) {
-            k.split  = k.split  || ImGui::IsKeyPressed(ImGuiKey_S, false);
-            k.remove = k.remove || ImGui::IsKeyPressed(ImGuiKey_Delete, false);
-        }
-    }
-
+    // Draw: the faceplate stretched over the window, the pop-ups and a thin
+    // status strip.
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(winW),
                                     static_cast<float>(winH)));

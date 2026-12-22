@@ -18,9 +18,11 @@
 // report.txt and a bounce with the song it was made from. Exit 1 on any
 // failure.
 
+#include "midi/MidiFile.hpp"
 #include "project/HemProject.hpp"
 #include "project/WavIo.hpp"
 #include "ui/ControlManifest.hpp"
+#include "ui/PianoRollView.hpp"
 #include "tools/MiniPng.hpp"
 
 #include <windows.h>
@@ -41,6 +43,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <stop_token>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -65,11 +68,15 @@ void check(bool ok, const std::string& what, const std::string& detail = {}) {
 }
 void     wait(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 double   seconds() { return static_cast<double>(GetTickCount64()) / 1000.0; }
+double   exactly() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 template <class... A> std::string fmt(std::format_string<A...> f, A&&... a) { return std::format(f, std::forward<A>(a)...); }
 
 // ---- Mouse and keys --------------------------------------------------------
 
+POINT g_hand{0, 0};                                    // where this program last put the mouse
+
 void mouseTo(int x, int y) {
+    g_hand = {x, y};
     INPUT in{};
     in.type       = INPUT_MOUSE;
     in.mi.dx      = static_cast<LONG>((x * 65536LL + 32768) / std::max(1, GetSystemMetrics(SM_CXSCREEN)));
@@ -78,6 +85,13 @@ void mouseTo(int x, int y) {
     SendInput(1, &in, sizeof in);
 }
 void mouseButton(bool down) {
+    // Under Wine a busy window can send the mouse back to an older place.
+    POINT now{};
+    if (GetCursorPos(&now) && (std::abs(now.x - g_hand.x) > 1 || std::abs(now.y - g_hand.y) > 1)) {
+        line(fmt("(the mouse had been moved from {},{} to {},{}: put back)", g_hand.x, g_hand.y, now.x, now.y));
+        mouseTo(g_hand.x, g_hand.y);
+        wait(30);
+    }
     INPUT in{};
     in.type       = INPUT_MOUSE;
     in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP;
@@ -242,6 +256,8 @@ void filesWindow() {
 struct App {
     PROCESS_INFORMATION proc{};
     HWND                window = nullptr;
+    std::jthread              brake;                    // makes the PC look slow
+    mutable std::atomic<bool> letGo = false;            // the brake rests
     fs::path            docs;
     int                 x0 = 0, y0 = 0, w = 1, h = 1;   // its picture on the screen
 
@@ -292,7 +308,34 @@ struct App {
         x0 = p.x; y0 = p.y; w = std::max(1L, c.right); h = std::max(1L, c.bottom);
         return true;
     }
+    // Two or three pictures a second, like a PC with heavy plugin windows
+    // open: after each picture the app's window thread stands still for the
+    // rest of 0.4 s. A machine that is slow already is held up less.
+    void slowDown() {
+        brake = std::jthread([this](std::stop_token enough) {
+            while (!enough.stop_requested()) {
+                if (letGo) { wait(20); continue; }
+                const double from = exactly();
+                DWORD_PTR    r    = 0;
+                wait(45);
+                SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_NORMAL, 2000, &r);
+                wait(10);                               // into its next picture, not between two
+                SuspendThread(proc.hThread);
+                wait(std::max(20, 400 - static_cast<int>((exactly() - from) * 1000.0)));
+                ResumeThread(proc.hThread);
+            }
+        });
+    }
+    // Until the app has gone round its loop a few times more.
+    void caughtUp() const {
+        for (int i = 0; i < 5; ++i) {
+            DWORD_PTR r = 0;
+            SendMessageTimeoutW(window, WM_NULL, 0, 0, SMTO_NORMAL, 5000, &r);
+            wait(20);
+        }
+    }
     void stop() {
+        brake = {};
         if (proc.hProcess == nullptr) return;
         PostMessageW(window, WM_CLOSE, 0, 0);
         if (WaitForSingleObject(proc.hProcess, 8000) != WAIT_OBJECT_0) TerminateProcess(proc.hProcess, 1);
@@ -320,6 +363,8 @@ struct App {
     }
     // Drag a row of the file window (its last row: all files) onto the app.
     void drop(std::size_t row, double cx, double cy) const {
+        letGo = true;                                   // some drag sources give up on a slow window
+        wait(450);
         const int ax = g_filesX + 60, ay = g_filesY + static_cast<int>(row) * kRow + 18, bx = sx(cx), by = sy(cy);
         if (g_helperDrags) {
             std::ofstream(g_out / "drag.tmp") << ax << ' ' << ay << ' ' << bx << ' ' << by << '\n';
@@ -335,6 +380,8 @@ struct App {
         }
         wait(1000);
         front();
+        wait(300);
+        letGo = false;
     }
     // A control of the faceplate, by its name on that page.
     static hem::ui::Rect place(hem::ui::Tab tab, std::string_view name) {
@@ -359,9 +406,17 @@ struct App {
             for (const auto& f : files(".wav"))
                 if (before.count(f) == 0) made = f;
         }
-        wait(1500);
+        // Written to the end: it has stopped growing for 1.5 s.
         std::error_code ec;
-        fs::copy_file(made, to, fs::copy_options::overwrite_existing, ec);
+        std::uintmax_t  size = 0;
+        for (int still = 0, i = 0; still < 15 && i < 600; ++i) {
+            wait(100);
+            const auto now = fs::file_size(made, ec);
+            still = !ec && now == size && now > 1000 ? still + 1 : 0;
+            size  = now;
+        }
+        fs::remove(to, ec);
+        fs::copy_file(made, to, ec);
         return ec ? hem::project::WavBuffer{} : hem::project::readWav(to.string());
     }
     void undo(int n = 1) const { while (n-- > 0) key('Z', true); }
@@ -547,6 +602,55 @@ void snapClicks(App& a) {
     check(p.tracks.size() == 3, "UNDO: one step takes all four off", s);
 }
 
+// Two taps on the skull half a second apart, three times over. The tempo has
+// to come from the clicks, however late the app gets round to them.
+void tapClicks(App& a) {
+    for (const int gap : {500, 420, 610}) {
+        std::string s;
+        wait(2500);                                   // a new series
+        a.point(1507, 115);
+        const auto tap = [] { mouseButton(true); const double at = exactly(); wait(60); mouseButton(false); return at; };
+        const double first = tap();
+        wait(gap - 60);
+        const double real = tap() - first;
+        wait(600);
+        const double got = 60.0 / a.save(&s).bpm;
+        check(std::fabs(got - real) < 0.04, fmt("TAP TEMPO: taps {:.0f} ms apart give {:.0f} ms", real * 1000.0, got * 1000.0));
+    }
+}
+
+// A note drawn in the piano roll, and the plugin list lying over the clips.
+void rollClicks(App& a, bool plugins) {
+    using hem::ui::PianoRollEditor;
+    std::string s;
+    if (!threeTracks(a)) return;
+    a.click(1182, 214, 500);
+    const double step = PianoRollEditor::kGridW / 32.0, row = PianoRollEditor::kGridY + 10.5 * PianoRollEditor::kRowH;
+    a.drag(PianoRollEditor::kGridX + 8.5 * step, row, PianoRollEditor::kGridX + 13.5 * step, row);
+    a.click(583, 212, 500);
+    auto p = a.save(&s);
+    hem::midi::MidiFile notes;
+    for (const auto& c : p.midiClips) notes.parseBytes(c.smfBytes);
+    const bool one = notes.notes().size() == 1;
+    const auto n   = one ? notes.notes()[0] : hem::midi::Note{};
+    check(one && n.startTick == 8 * PianoRollEditor::kStepTicks && n.lengthTicks == 6 * PianoRollEditor::kStepTicks - 10, "PIANO ROLL: a note drawn from step 9 to step 14",
+          fmt("{} notes, the first from tick {} for {}", notes.notes().size(), n.startTick, n.lengthTicks));
+    if (!plugins) return;
+    a.click(1596, 392);                               // an empty slot opens the plugin list
+    wait(20000);                                      // the first scan opens every plugin once
+    a.caughtUp();
+    picture("plugin_list");
+    a.drag(X(2), Y(1), X(4), Y(1));
+    p = a.save(&s);
+    check(has(p, 1, {{0, 8}}), "PLUGIN LIST: a drag on it leaves the clip underneath alone", s);
+    a.click(1335, 170);                               // its X
+    a.caughtUp();                                     // gone from the screen
+    a.drag(X(2), Y(1), X(4), Y(1));
+    p = a.save(&s);
+    check(has(p, 1, {{2, 8}}), "PLUGIN LIST: closed, the same drag moves the clip", s);
+    picture("plugin_list_closed");
+}
+
 // UNDO, REDO, SPLIT and DELETE on the bottom rail.
 void buttonClicks(App& a) {
     using hem::ui::Tab;
@@ -628,6 +732,7 @@ void knobClicks(App& a) {
         a.drag(cx, cy, cx, std::clamp(cy - k.by, 5.0, 1075.0));
         a.point(960, 1040);
         wait(200);
+        a.caughtUp();
         turned.push_back(a.see(r).rgba != was.rgba);
     }
     picture("knobs_turned");
@@ -682,6 +787,7 @@ void trackClicks(App& a, bool plugins) {
               std::string(plugins ? " and a real HEM plugin" : ""), s);
     a.click(kNameX, Y(1), 40);
     a.click(kNameX, Y(1), 500);
+    a.caughtUp();                                     // the box is there to type in
     picture("rename_box");
     type("Lap steel");
     key(VK_RETURN);
@@ -740,10 +846,12 @@ void trackClicks(App& a, bool plugins) {
 int main(int argc, char** argv) {
     fs::path exe, out = "real-clicks-out";
     std::string only;
+    bool        slow = false;                         // every part on a slow PC
     for (int i = 1; i + 1 < argc; i += 2) {
         if (std::string(argv[i]) == "--app") exe = fs::absolute(argv[i + 1]);
         if (std::string(argv[i]) == "--out") out = argv[i + 1];
         if (std::string(argv[i]) == "--only") only = argv[i + 1];
+        if (std::string(argv[i]) == "--slow") slow = std::string(argv[i + 1]) == "yes";
         if (std::string(argv[i]) == "--drag-by") g_helperDrags = std::string(argv[i + 1]) == "helper";
     }
     std::error_code ec;
@@ -790,12 +898,20 @@ int main(int argc, char** argv) {
 
     const std::pair<const char*, std::function<void(App&)>> parts[] = {
         {"clips", clipClicks}, {"drop_and_snap", snapClicks}, {"buttons", buttonClicks}, {"knobs", knobClicks},
-        {"tracks", [&](App& a) { trackClicks(a, plugins); }}};
+        {"tracks", [&](App& a) { trackClicks(a, plugins); }},
+        {"roll_and_list", [&](App& a) { rollClicks(a, plugins); }},
+        {"tap", tapClicks},
+        {"tap_slow_pc", [](App& a) { a.slowDown(); tapClicks(a); }},
+        {"clips_slow_pc", [](App& a) { a.slowDown(); clipClicks(a); }},
+        {"knobs_slow_pc", [](App& a) { a.slowDown(); knobClicks(a); }}};
     for (const auto& [name, run] : parts) {
         if (!only.empty() && only != name) continue;
         line(std::string("---- ") + name);
         App a;
-        if (a.start(exe, g_out / "home" / name)) run(a);
+        if (a.start(exe, g_out / "home" / name)) {
+            if (slow) a.slowDown();
+            run(a);
+        }
         else check(false, "the app opens a window", exe.string());
         a.stop();
     }

@@ -432,6 +432,7 @@ struct Rig {
     std::string                          dir;
     hem::ui::ControlInput                input;
     std::string                          lastStatus;
+    double repeatedMs = 0.0;   // the real time between two taps
 
     Rig(const std::string& projectDir, const RigOpts& o)
         : glue(std::make_unique<hem::ui::EngineGlue>(kSr)), dir(projectDir), input(bus) {

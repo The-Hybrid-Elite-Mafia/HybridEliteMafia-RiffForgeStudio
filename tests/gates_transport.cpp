@@ -407,6 +407,19 @@ void gate_Record_TakeLandsWhereRecordingStarted() {
 // Tap tempo: the BPM is the average of the inter-tap intervals, and a long
 // gap starts a fresh series.
 void gate_Transport_TapTempo() {
+    {   // A slow picture gets to both taps late and almost together: the
+        // tempo still comes from when the mouse went down.
+        hem::ui::EngineGlue late(static_cast<double>(kSr));
+        hem::ui::ParamBus   bus;
+        late.sync(bus);
+        for (const double at : {10.0, 10.5}) {
+            late.pressedAt(at);
+            bus.fire(hem::ui::ParamId::TransportTapTempo);
+            late.sync(bus);
+        }
+        const double bpm = static_cast<double>(bus.get(hem::ui::ParamId::SessionBpm));
+        check(std::fabs(bpm - 120.0) < 0.01, "Tap tempo: counts from the clicks, not from the picture", std::to_string(bpm));
+    }
     hem::ui::EngineGlue glue(static_cast<double>(kSr));
     // Four taps 0.5 s apart -> 120 BPM.
     glue.tapTempo(0.0);

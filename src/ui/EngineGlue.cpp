@@ -662,7 +662,7 @@ void EngineGlue::sync(ParamBus& bus) {
     if (bus.consume(ParamId::TransportTapTempo)) {
         const double nowSec = std::chrono::duration<double>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
-        const double bpm = tapTempo(nowSec);
+        const double bpm = tapTempo(pressedAt_ >= 0.0 ? pressedAt_ : nowSec);
         if (bpm > 0.0) {
             bus.set(ParamId::SessionBpm, static_cast<float>(bpm));
             transport_.setBpm(bpm);

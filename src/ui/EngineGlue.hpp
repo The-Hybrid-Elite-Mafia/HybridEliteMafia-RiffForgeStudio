@@ -397,15 +397,19 @@ private:
     // kTapResetSeconds starts a fresh series.
     static constexpr double   kTapResetSeconds = 2.0;
     double                    lastTapSec_ = -1.0;
+    double                    pressedAt_  = -1.0;
     std::array<double, 4>     tapIntervals_{};
     int                       tapCount_   = 0;
 
 public:
     // Register a tap at `nowSeconds` and return the BPM implied by the
     // recent taps (0 if there are not yet two taps). Pure of wall-clock so
-    // it can be tested with controlled timestamps; sync() calls it with a
-    // steady-clock reading.
+    // it can be tested with controlled timestamps; sync() calls it with the
+    // time of the click, or a steady-clock reading when there was none.
     double tapTempo(double nowSeconds) noexcept;
+    // When the mouse went down for the press that is being handled, in
+    // seconds. A tap counts from there, not from the next sync().
+    void   pressedAt(double seconds) noexcept { pressedAt_ = seconds; }
 };
 
 } // namespace hem::ui

@@ -300,9 +300,12 @@ void applyPos(Rig& r, const Ctl& c, const Pos& p) {
             if (pressed && p.how == Pos::How::Click) r.input.release();
             if (pressed && p.repeatMs > 0) {
                 r.sync();
+                const auto firstAt = std::chrono::steady_clock::now();
                 std::this_thread::sleep_for(std::chrono::milliseconds(p.repeatMs));
                 r.input.press(d.tab, cx, cy);
                 r.input.release();
+                r.sync();
+                r.repeatedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - firstAt).count();
             }
             return;
         }
@@ -660,10 +663,14 @@ Family famTransport(const Ctl& c) {
         f.probe.fixture = "BPM 100, metronome on; two taps 500 ms apart (real time)";
         f.probe.setup = [](Rig& r) { setp(r, ParamId::SessionBpm, 100.0f); setp(r, ParamId::TransportMetronome, 1.0f); r.sync(); };
         f.probe.seconds = 2.2;
-        f.probe.collect = [](Rig& r, Obs& o) { o.num["bpm"] = r.bus.get(ParamId::SessionBpm); };
+        f.probe.collect = [](Rig& r, Obs& o) { o.num["bpm"] = r.bus.get(ParamId::SessionBpm); o.num["gap"] = r.repeatedMs; };
         f.verify = [](Sweep& s) {
             Req q; auto& p = s.pressed();
-            q(std::fabs(p.num["bpm"] - 120.0) < 3.0, "BPM 120 +-3 after taps 0.5 s apart (got " + f1(p.num["bpm"]) + ")");
+            // Windows can wake up a timer step (15.6 ms) later than asked, so
+            // the taps are checked against when they really came.
+            const double real = 60000.0 / p.num["gap"];
+            q(p.num["gap"] >= 499.0 && p.num["gap"] < 700.0, "the taps came about 0.5 s apart (" + f1(p.num["gap"]) + " ms)");
+            q(std::fabs(p.num["bpm"] - real) < 1.0, "BPM " + f1(real) + " +-1 after taps " + f1(p.num["gap"]) + " ms apart (got " + f1(p.num["bpm"]) + ")");
             auto h = hitTimes(p.a.mono(), -50.0);
             if (h.size() >= 3) {
                 const double gap = (h[2] - h[0]) / 2.0;
