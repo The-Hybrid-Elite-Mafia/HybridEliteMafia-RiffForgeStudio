@@ -39,6 +39,10 @@ public:
     void requestQuit() noexcept { quit_ = true; }
 
 private:
+    // One screen refresh. `pictureOnly`: draw, but take no clicks and run no
+    // commands (see pictureOnlyFrame()).
+    void frame(bool pictureOnly);
+    void pictureOnlyFrame();
     void drawDevicePanel();   // the Audio Device picker window
     void drawPluginPicker();  // the VST3 plugin list for a Track Inspector slot
     void drawLyricEditor(int winW, int winH);   // ACE-Step LYRIC SCRIPT EDITOR typing box

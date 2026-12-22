@@ -3,6 +3,7 @@
 #ifdef HEM_BUILD_UI
 
 #include "ui/ControlInput.hpp"
+#include "ui/EventPump.hpp"
 #include "ui/GpuCompositor.hpp"
 #include "ui/HitTest.hpp"
 #include "ui/PianoRollView.hpp"
@@ -105,6 +106,18 @@ struct App::Impl {
     int                         aceOnline = 0;
     // The lyric typing box's text buffer (ImGui edits it in place).
     std::vector<char>           lyricBuf;
+    bool                        inFrame = false;   // frame() is running (a file dialog may keep it there)
+
+    bool pluginWindowOpen() {
+        const auto any = [](hem::vst::InsertChain& chain) {
+            for (int s = 0; s < hem::vst::InsertChain::kSlotCount; ++s)
+                if (const auto* p = chain.plugin(s); p && p->editorOpen()) return true;
+            return false;
+        };
+        for (int ch = 0; ch < hem::ui::kMixerChannels; ++ch)
+            if (any(glue->channelInserts(ch))) return true;
+        return any(glue->masterInserts());
+    }
 };
 
 namespace {
@@ -406,9 +419,49 @@ void App::drawDevicePanel() {
 
 int App::run() {
     if (!impl_->window) return 1;
+    // While Windows runs a loop of its own (a window is being dragged, a
+    // plugin has a menu open) the loop below stands still: keep the picture
+    // moving from there.
+    ModalTicker ticker([this] {
+        const auto idle = std::chrono::steady_clock::now() - impl_->lastFrame;
+        if (!impl_->inFrame && idle > std::chrono::milliseconds(40)) pictureOnlyFrame();
+    }, 15);
     while (!quit_ && !glfwWindowShouldClose(impl_->window)) {
-        glfwPollEvents();
+        // With plugin windows open their redraws share this thread: give them
+        // a slice per frame instead of waiting until they are all done.
+#ifdef _WIN32
+        if (impl_->pluginWindowOpen()) {
+            if (pumpMessages(8.0).quit) glfwSetWindowShouldClose(impl_->window, GLFW_TRUE);
+        } else
+#endif
+            glfwPollEvents();
+        impl_->inFrame = true;
+        frame(false);
+        impl_->inFrame = false;
+    }
+    return 0;
+}
 
+// Draws RiffForge without taking any input, from inside somebody else's
+// message loop. A plugin may be drawing right then: hand its OpenGL back.
+void App::pictureOnlyFrame() {
+    impl_->inFrame = true;
+#ifdef _WIN32
+    const HGLRC theirs   = wglGetCurrentContext();
+    const HDC   theirsDc = wglGetCurrentDC();
+#endif
+    glfwMakeContextCurrent(impl_->window);
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    frame(true);
+    ImGui::GetIO().ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+#ifdef _WIN32
+    if (theirs != nullptr) wglMakeCurrent(theirsDc, theirs);
+#endif
+    impl_->inFrame = false;
+}
+
+void App::frame(bool pictureOnly) {
+    if (!pictureOnly) {
         // Instrument Forge LAYER buttons: pick a sound file (WAV, MP3,
         // FLAC) for that layer. Cancel leaves the layer as it was.
         {
@@ -498,67 +551,70 @@ int App::run() {
             if (!st.empty()) impl_->statusLine = std::move(st);
         }
 
-        // F8 switches GPU <-> CPU drawing, to compare speed on this PC.
-        const bool f8 = glfwGetKey(impl_->window, GLFW_KEY_F8) == GLFW_PRESS;
-        if (f8 && !impl_->prevF8 && impl_->gpu.ready()) impl_->useGpu = !impl_->useGpu;
-        impl_->prevF8 = f8;
+    }   // !pictureOnly
 
-        // Build the current tab's frame.
-        const auto t0 = std::chrono::steady_clock::now();
-        unsigned int frameTex = impl_->tex;
-        impl_->renderer->buildDrawList(impl_->currentTab, impl_->bus, impl_->ops);
-        if (impl_->currentTab == hem::ui::Tab::BeatPianoRoll) {
-            // The piano-roll grid, its notes and the playhead.
-            const auto& tp = impl_->glue->transport();
-            const double bpm = std::max(30.0, static_cast<double>(impl_->bus.get(hem::ui::ParamId::SessionBpm)));
-            const double tick = static_cast<double>(tp.heardSamples()) /
-                (impl_->glue->sampleRate() * 60.0 / bpm / hem::midi::kTicksPerQuarter);
-            impl_->roll.appendDrawOps(impl_->glue->pianoRoll(), impl_->glue->rollLoopTicks(),
-                                      tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,
-                                      impl_->ops, impl_->renderer.get());
-        }
-        // The live faceplate: tab labels, readouts, meters, lanes, names.
-        impl_->face.update(*impl_->glue, impl_->bus, impl_->currentTab,
-                           impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
-        impl_->face.state().aceOnline  = impl_->aceOnline;
-        impl_->face.state().lyricsLive = true;
-        hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
-        if (impl_->useGpu) {
-            // GPU: the graphics card assembles the picture from art it
-            // already holds; only the list of quads is sent.
-            impl_->gpu.render(impl_->ops);
-            frameTex = impl_->gpu.frameTexture();
-        } else {
-            // CPU: paint all 1920x1080 pixels, then upload ~8 MB.
-            impl_->renderer->execute(impl_->ops, impl_->fb);
-            glBindTexture(GL_TEXTURE_2D, impl_->tex);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
-                         impl_->fb.width(), impl_->fb.height(),
-                         0, GL_RGBA, GL_UNSIGNED_BYTE, impl_->fb.data());
-        }
-        const auto t1 = std::chrono::steady_clock::now();
-        const double buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        const double frameMs = impl_->lastFrame.time_since_epoch().count() == 0 ? 0.0
-            : std::chrono::duration<double, std::milli>(t1 - impl_->lastFrame).count();
-        impl_->lastFrame  = t1;
-        impl_->buildMsAvg = impl_->buildMsAvg * 0.95 + buildMs * 0.05;
-        if (frameMs > 0.0) impl_->frameMsAvg = impl_->frameMsAvg * 0.95 + frameMs * 0.05;
+    // F8 switches GPU <-> CPU drawing, to compare speed on this PC.
+    const bool f8 = glfwGetKey(impl_->window, GLFW_KEY_F8) == GLFW_PRESS;
+    if (f8 && !impl_->prevF8 && impl_->gpu.ready()) impl_->useGpu = !impl_->useGpu;
+    impl_->prevF8 = f8;
 
-        // Mouse input -> HitTest -> ParamBus
-        double mx, my;
-        glfwGetCursorPos(impl_->window, &mx, &my);
-        int winW, winH;
-        glfwGetFramebufferSize(impl_->window, &winW, &winH);
-        // The cursor is in window coordinates (not framebuffer pixels, which
-        // differ on a scaled display): map through the window size.
-        int scrW = 0, scrH = 0;
-        glfwGetWindowSize(impl_->window, &scrW, &scrH);
-        const double cx = mx * static_cast<double>(hem::ui::kCanvasWidth) /
-                           static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
-        const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
-                           static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
-        bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-        bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    // Build the current tab's frame.
+    const auto t0 = std::chrono::steady_clock::now();
+    unsigned int frameTex = impl_->tex;
+    impl_->renderer->buildDrawList(impl_->currentTab, impl_->bus, impl_->ops);
+    if (impl_->currentTab == hem::ui::Tab::BeatPianoRoll) {
+        // The piano-roll grid, its notes and the playhead.
+        const auto& tp = impl_->glue->transport();
+        const double bpm = std::max(30.0, static_cast<double>(impl_->bus.get(hem::ui::ParamId::SessionBpm)));
+        const double tick = static_cast<double>(tp.heardSamples()) /
+            (impl_->glue->sampleRate() * 60.0 / bpm / hem::midi::kTicksPerQuarter);
+        impl_->roll.appendDrawOps(impl_->glue->pianoRoll(), impl_->glue->rollLoopTicks(),
+                                  tp.state() == hem::Transport::State::Stopped ? -1.0 : tick,
+                                  impl_->ops, impl_->renderer.get());
+    }
+    // The live faceplate: tab labels, readouts, meters, lanes, names.
+    impl_->face.update(*impl_->glue, impl_->bus, impl_->currentTab,
+                       impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
+    impl_->face.state().aceOnline  = impl_->aceOnline;
+    impl_->face.state().lyricsLive = true;
+    hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
+    if (impl_->useGpu) {
+        // GPU: the graphics card assembles the picture from art it
+        // already holds; only the list of quads is sent.
+        impl_->gpu.render(impl_->ops);
+        frameTex = impl_->gpu.frameTexture();
+    } else {
+        // CPU: paint all 1920x1080 pixels, then upload ~8 MB.
+        impl_->renderer->execute(impl_->ops, impl_->fb);
+        glBindTexture(GL_TEXTURE_2D, impl_->tex);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
+                     impl_->fb.width(), impl_->fb.height(),
+                     0, GL_RGBA, GL_UNSIGNED_BYTE, impl_->fb.data());
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const double buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    const double frameMs = impl_->lastFrame.time_since_epoch().count() == 0 ? 0.0
+        : std::chrono::duration<double, std::milli>(t1 - impl_->lastFrame).count();
+    impl_->lastFrame  = t1;
+    impl_->buildMsAvg = impl_->buildMsAvg * 0.95 + buildMs * 0.05;
+    if (frameMs > 0.0) impl_->frameMsAvg = impl_->frameMsAvg * 0.95 + frameMs * 0.05;
+
+    // Mouse input -> HitTest -> ParamBus
+    double mx, my;
+    glfwGetCursorPos(impl_->window, &mx, &my);
+    int winW, winH;
+    glfwGetFramebufferSize(impl_->window, &winW, &winH);
+    // The cursor is in window coordinates (not framebuffer pixels, which
+    // differ on a scaled display): map through the window size.
+    int scrW = 0, scrH = 0;
+    glfwGetWindowSize(impl_->window, &scrW, &scrH);
+    const double cx = mx * static_cast<double>(hem::ui::kCanvasWidth) /
+                       static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
+    const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
+                       static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
+    bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+    bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+    if (!pictureOnly) {
         hem::ui::PointerMods mods;
         mods.fine = glfwGetKey(impl_->window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                     glfwGetKey(impl_->window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
@@ -693,57 +749,56 @@ int App::run() {
         }
         impl_->prevMouseDown  = down;
         impl_->prevRightDown  = rdown;
+    }   // !pictureOnly
 
-        // Draw: ImGui frame with the texture stretched over the viewport,
-        // plus a thin status strip overlay.
-        ImGui_ImplOpenGL3_NewFrame();
-        ImGui_ImplGlfw_NewFrame();
-        // Pop-up text follows the window size like the faceplate does.
-        ImGui::GetIO().FontGlobalScale =
-            std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
-        ImGui::NewFrame();
+    // Draw: ImGui frame with the texture stretched over the viewport,
+    // plus a thin status strip overlay.
+    ImGui_ImplOpenGL3_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    // Pop-up text follows the window size like the faceplate does.
+    ImGui::GetIO().FontGlobalScale =
+        std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
+    ImGui::NewFrame();
 
-        ImGui::SetNextWindowPos(ImVec2(0, 0));
-        ImGui::SetNextWindowSize(ImVec2(static_cast<float>(winW),
-                                        static_cast<float>(winH)));
-        ImGui::Begin("##hem_canvas", nullptr,
-                     ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
-                     ImGuiWindowFlags_NoMove     | ImGuiWindowFlags_NoScrollbar |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoInputs);
-        ImGui::GetWindowDrawList()->AddImage(
-            static_cast<ImTextureID>(frameTex),
-            ImVec2(0, 0),
-            ImVec2(static_cast<float>(winW), static_cast<float>(winH)));
+    ImGui::SetNextWindowPos(ImVec2(0, 0));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(winW),
+                                    static_cast<float>(winH)));
+    ImGui::Begin("##hem_canvas", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                 ImGuiWindowFlags_NoMove     | ImGuiWindowFlags_NoScrollbar |
+                 ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoInputs);
+    ImGui::GetWindowDrawList()->AddImage(
+        static_cast<ImTextureID>(frameTex),
+        ImVec2(0, 0),
+        ImVec2(static_cast<float>(winW), static_cast<float>(winH)));
+    ImGui::End();
+
+    if (impl_->showDevicePanel && impl_->devices)
+        drawDevicePanel();
+    if (impl_->pickerOpen)
+        drawPluginPicker();
+    if (impl_->currentTab == hem::ui::Tab::AceStepStudio)
+        drawLyricEditor(winW, winH);
+
+    // Status strip.
+    if (!impl_->statusLine.empty()) {
+        ImGui::SetNextWindowPos(
+            ImVec2(10.0f, static_cast<float>(winH) - 40.0f * ImGui::GetIO().FontGlobalScale - 6.0f));
+        ImGui::SetNextWindowBgAlpha(0.6f);
+        ImGui::Begin("Status", nullptr,
+                     ImGuiWindowFlags_NoTitleBar |
+                     ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoMove);
+        ImGui::TextUnformatted(impl_->statusLine.c_str());
         ImGui::End();
-
-        if (impl_->showDevicePanel && impl_->devices)
-            drawDevicePanel();
-        if (impl_->pickerOpen)
-            drawPluginPicker();
-        if (impl_->currentTab == hem::ui::Tab::AceStepStudio)
-            drawLyricEditor(winW, winH);
-
-        // Status strip.
-        if (!impl_->statusLine.empty()) {
-            ImGui::SetNextWindowPos(
-                ImVec2(10.0f, static_cast<float>(winH) - 40.0f * ImGui::GetIO().FontGlobalScale - 6.0f));
-            ImGui::SetNextWindowBgAlpha(0.6f);
-            ImGui::Begin("Status", nullptr,
-                         ImGuiWindowFlags_NoTitleBar |
-                         ImGuiWindowFlags_AlwaysAutoResize |
-                         ImGuiWindowFlags_NoMove);
-            ImGui::TextUnformatted(impl_->statusLine.c_str());
-            ImGui::End();
-        }
-
-        ImGui::Render();
-        glViewport(0, 0, winW, winH);
-        glClearColor(0.04f, 0.05f, 0.06f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        glfwSwapBuffers(impl_->window);
     }
-    return 0;
+
+    ImGui::Render();
+    glViewport(0, 0, winW, winH);
+    glClearColor(0.04f, 0.05f, 0.06f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+    glfwSwapBuffers(impl_->window);
 }
 
 } // namespace hem::ui
