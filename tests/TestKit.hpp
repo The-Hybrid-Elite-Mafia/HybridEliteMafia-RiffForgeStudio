@@ -30,5 +30,6 @@ void runForgeGates();
 void runPianoRollGates();
 void runSessionGates();
 void runExportGates();
+void runLatencyGates();
 
 } // namespace hem::test

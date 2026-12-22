@@ -246,7 +246,7 @@ if(HEM_BUILD_TESTS)
     add_executable(forge_verification
         tests/forge_verification.cpp
         tests/gates_realtime.cpp tests/gates_transport.cpp tests/gates_controls.cpp tests/gates_bounce.cpp tests/gates_limiter.cpp
-        tests/gates_asio.cpp tests/gates_vst3.cpp tests/gates_mixer.cpp tests/gates_riffrepair.cpp tests/gates_beat.cpp tests/gates_rifflab.cpp tests/gates_forge.cpp tests/gates_pianoroll.cpp tests/gates_session.cpp tests/gates_export.cpp
+        tests/gates_asio.cpp tests/gates_vst3.cpp tests/gates_mixer.cpp tests/gates_riffrepair.cpp tests/gates_beat.cpp tests/gates_rifflab.cpp tests/gates_forge.cpp tests/gates_pianoroll.cpp tests/gates_session.cpp tests/gates_export.cpp tests/gates_latency.cpp
         tests/AllocProbe.cpp)
     target_link_libraries(forge_verification PRIVATE hem_core)
     target_include_directories(forge_verification PRIVATE
@@ -266,7 +266,7 @@ if(HEM_BUILD_TESTS)
         HybridEliteMafia_RiffForgeStudio)
     set_property(SOURCE tests/gates_session.cpp APPEND PROPERTY COMPILE_DEFINITIONS
         "HEM_TEST_FIXTURE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures\"")
-    set_property(SOURCE tests/gates_export.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    set_property(SOURCE tests/gates_export.cpp tests/gates_latency.cpp APPEND PROPERTY COMPILE_DEFINITIONS
         "HEM_VST3_FIXTURE_DIR=\"${HEM_VST3_FIXTURE_DIR}\"")
     set_property(SOURCE tests/gates_vst3.cpp APPEND PROPERTY COMPILE_DEFINITIONS
         "HEM_VST3_FIXTURE_DIR=\"${HEM_VST3_FIXTURE_DIR}\""

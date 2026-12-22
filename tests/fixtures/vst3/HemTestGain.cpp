@@ -23,6 +23,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -40,6 +41,7 @@ const FUID kGainUid(0x48454D54, 0x4741494E, 0x50524F43, 0x00000001);
 const FUID kGainLatencyUid(0x48454D54, 0x4741494E, 0x50524F43, 0x00000002);
 const FUID kGainMonoUid(0x48454D54, 0x4741494E, 0x50524F43, 0x00000003);
 const FUID kGainControllerUid(0x48454D54, 0x4741494E, 0x4354524C, 0x00000001);
+const FUID kDelayControllerUid(0x48454D54, 0x4741494E, 0x4354524C, 0x00000002);
 
 constexpr char kHelloMessage[] = "HemHello";
 
@@ -50,7 +52,7 @@ public:
     enum class Variant { Stereo, Latency, Mono };
 
     explicit GainProcessor(Variant variant) : variant_(variant) {
-        setControllerClass(kGainControllerUid);
+        setControllerClass(variant == Variant::Latency ? kDelayControllerUid : kGainControllerUid);
     }
 
     static FUnknown* createStereo(void*) {
@@ -84,11 +86,13 @@ public:
     }
 
     uint32 PLUGIN_API getLatencySamples() override {
-        return variant_ == Variant::Latency ? static_cast<uint32>(fx::kGainLatency) : 0;
+        return variant_ == Variant::Latency ? static_cast<uint32>(latency_) : 0;
     }
 
     tresult PLUGIN_API setActive(TBool state) override {
-        for (auto& line : delay_) line.fill(0.0f);
+        // A new delay takes effect when the host switches the plugin off and on.
+        if (state) latency_ = fx::latencyOf(wantedDelay_.load(std::memory_order_relaxed));
+        for (auto& line : delay_) line.assign(static_cast<std::size_t>(latency_), 0.0f);
         delayPos_ = 0;
         return AudioEffect::setActive(state);
     }
@@ -98,14 +102,21 @@ public:
             const int32 count = data.inputParameterChanges->getParameterCount();
             for (int32 i = 0; i < count; ++i) {
                 Vst::IParamValueQueue* queue = data.inputParameterChanges->getParameterData(i);
-                if (queue == nullptr || queue->getParameterId() != fx::kGainParam) continue;
+                if (queue == nullptr) continue;
                 int32           offset = 0;
                 Vst::ParamValue value  = 0.0;
-                if (queue->getPoint(queue->getPointCount() - 1, offset, value) == kResultOk)
+                if (queue->getPoint(queue->getPointCount() - 1, offset, value) != kResultOk)
+                    continue;
+                if (queue->getParameterId() == fx::kGainParam)
                     gain_.store(value, std::memory_order_relaxed);
+                if (queue->getParameterId() == fx::kDelayParam)
+                    wantedDelay_.store(value, std::memory_order_relaxed);
             }
         }
         if (data.outputParameterChanges != nullptr) {
+            // Tells the control part, which asks the host for a restart.
+            if (variant_ == Variant::Latency)
+                report(data, fx::kDelayReportParam, wantedDelay_.load(std::memory_order_relaxed));
             report(data, fx::kConnectedParam,
                    connected_.load(std::memory_order_relaxed) ? 1.0 : 0.0);
             if (const Vst::ProcessContext* ctx = data.processContext; ctx != nullptr) {
@@ -130,7 +141,7 @@ public:
         for (int32 c = 0; c < channels; ++c) {
             const float* in  = data.inputs[0].channelBuffers32[c];
             float*       out = data.outputs[0].channelBuffers32[c];
-            if (variant_ != Variant::Latency) {
+            if (variant_ != Variant::Latency || latency_ == 0) {
                 for (int32 i = 0; i < data.numSamples; ++i) out[i] = in[i] * gain;
                 continue;
             }
@@ -143,9 +154,9 @@ public:
                 pos       = (pos + 1) % line.size();
             }
         }
-        if (variant_ == Variant::Latency)
+        if (variant_ == Variant::Latency && latency_ > 0)
             delayPos_ = (delayPos_ + static_cast<std::size_t>(data.numSamples)) %
-                        static_cast<std::size_t>(fx::kGainLatency);
+                        static_cast<std::size_t>(latency_);
         return kResultOk;
     }
 
@@ -154,13 +165,18 @@ public:
         double     gain = 0.0;
         if (!streamer.readDouble(gain)) return kResultFalse;
         gain_.store(std::clamp(gain, 0.0, 1.0), std::memory_order_relaxed);
+        double delay = 0.0;   // states saved before the delay knob existed end here
+        if (streamer.readDouble(delay))
+            wantedDelay_.store(std::clamp(delay, 0.0, 1.0), std::memory_order_relaxed);
         return kResultOk;
     }
 
     tresult PLUGIN_API getState(IBStream* state) override {
         IBStreamer streamer(state, kLittleEndian);
-        return streamer.writeDouble(gain_.load(std::memory_order_relaxed)) ? kResultOk
-                                                                             : kResultFalse;
+        return streamer.writeDouble(gain_.load(std::memory_order_relaxed)) &&
+                       streamer.writeDouble(wantedDelay_.load(std::memory_order_relaxed))
+                   ? kResultOk
+                   : kResultFalse;
     }
 
     // Message from the control part, delivered through the host.
@@ -200,13 +216,15 @@ private:
     Variant             variant_;
     std::atomic<double> gain_{fx::kGainDefault};
     std::atomic<bool>   connected_{false};
-    std::array<std::array<float, fx::kGainLatency>, kMaxChannels> delay_{};
+    std::atomic<double> wantedDelay_{fx::kDelayDefault};
+    int                 latency_ = fx::kGainLatency;
+    std::array<std::vector<float>, kMaxChannels> delay_{};
     std::size_t delayPos_ = 0;
 };
 
 // ---- control part ----------------------------------------------------------
 
-class GainController final : public Vst::EditController {
+class GainController : public Vst::EditController {
 public:
     static FUnknown* create(void*) {
         return static_cast<Vst::IEditController*>(new GainController());
@@ -270,6 +288,45 @@ public:
     }
 };
 
+// HemTestGain Latency: the same controls plus the delay knob.
+class DelayController final : public GainController {
+public:
+    static FUnknown* create(void*) {
+        return static_cast<Vst::IEditController*>(new DelayController());
+    }
+
+    tresult PLUGIN_API initialize(FUnknown* context) override {
+        const tresult result = GainController::initialize(context);
+        if (result != kResultOk) return result;
+        parameters.addParameter(STR16("Delay"), nullptr, 0, fx::kDelayDefault,
+                                Vst::ParameterInfo::kNoFlags,
+                                static_cast<int32>(fx::kDelayParam));
+        parameters.addParameter(STR16("Delay report"), nullptr, 0, fx::kDelayDefault,
+                                Vst::ParameterInfo::kIsReadOnly,
+                                static_cast<int32>(fx::kDelayReportParam));
+        return kResultOk;
+    }
+
+    tresult PLUGIN_API setComponentState(IBStream* state) override {
+        const tresult result = GainController::setComponentState(state);
+        IBStreamer    streamer(state, kLittleEndian);
+        double        delay = 0.0;   // follows the gain in the audio part's state
+        if (result == kResultOk && streamer.readDouble(delay)) {
+            setParamNormalized(fx::kDelayParam, delay);
+            setParamNormalized(fx::kDelayReportParam, delay);
+        }
+        return result;
+    }
+
+    // The audio part's delay changed: ask the host to switch it off and on.
+    tresult PLUGIN_API setParamNormalized(Vst::ParamID id, Vst::ParamValue value) override {
+        const bool newDelay = id == fx::kDelayReportParam && value != getParamNormalized(id);
+        const tresult result = EditController::setParamNormalized(id, value);
+        if (newDelay && componentHandler) componentHandler->restartComponent(Vst::kLatencyChanged);
+        return result;
+    }
+};
+
 } // namespace
 
 // ---- the plugin file's table of contents -----------------------------------
@@ -303,5 +360,11 @@ SMTG_EXPORT_SYMBOL Steinberg::IPluginFactory* PLUGIN_API GetPluginFactory() {
                                        kVstComponentControllerClass, "HemTestGain Controller",
                                        0, "", fx::kVendor, "1.0.0", kVstVersionString);
     gPluginFactory->registerClass(&controllerClass, &GainController::create);
+
+    static PClassInfo2 delayControllerClass(kDelayControllerUid.toTUID(), PClassInfo::kManyInstances,
+                                            kVstComponentControllerClass,
+                                            "HemTestGain Latency Controller", 0, "", fx::kVendor,
+                                            "1.0.0", kVstVersionString);
+    gPluginFactory->registerClass(&delayControllerClass, &DelayController::create);
     return gPluginFactory;
 }

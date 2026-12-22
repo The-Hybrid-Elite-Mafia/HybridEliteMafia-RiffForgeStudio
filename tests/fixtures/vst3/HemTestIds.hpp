@@ -39,6 +39,17 @@ inline constexpr double        kCtxSamplesScale     = 1099511627776.0;   // 2^40
 
 inline constexpr int kGainLatency = 64;
 
+// "Delay" (HemTestGain Latency only): how many samples the plugin adds,
+// 0..kMaxTestLatency. Like a real plugin's quality switch, it changes the
+// reported latency and asks the host for a restart.
+inline constexpr std::uint32_t kDelayParam       = 103;
+inline constexpr std::uint32_t kDelayReportParam = 104;   // read-only
+inline constexpr int           kMaxTestLatency   = 16384;
+inline constexpr double        kDelayDefault     = static_cast<double>(kGainLatency) / kMaxTestLatency;
+inline constexpr int latencyOf(double normalized) {
+    return static_cast<int>(normalized * kMaxTestLatency + 0.5);
+}
+
 // While this environment variable is set, HemTestGain refuses to start.
 inline constexpr char kRefuseEnv[] = "HEM_TEST_GAIN_REFUSE";
 
