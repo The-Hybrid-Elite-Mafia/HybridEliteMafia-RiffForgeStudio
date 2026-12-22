@@ -340,14 +340,9 @@ void gate_KeyUp_And_NewNotes() {
 // ===========================================================================
 
 // Open one of the 0.1.3 songs the way the OPEN button does.
-std::string openOld(Session& s, int song) {
-    const fs::path from = fs::path(HEM_TEST_FIXTURE_DIR) / "old_songs" / ("song" + std::to_string(song));
-    const std::string dir = freshDir("old_song" + std::to_string(song));
-    std::error_code ec;
-    fs::copy(from, dir, fs::copy_options::recursive | fs::copy_options::overwrite_existing, ec);
-    s.press(ParamId::FileOpen, dir);
+void openOld(Session& s, int song) {
+    s.press(ParamId::FileOpen, std::string(HEM_TEST_FIXTURE_DIR) + "/old_songs/song" + std::to_string(song));
     s.frame();
-    return dir;
 }
 
 WavBuffer oldBounce(int song) {
@@ -359,7 +354,7 @@ void gate_OldSongs_SoundTheSame() {
     for (int song : {1, 2}) {
         const WavBuffer was = oldBounce(song);
         Session s;
-        const std::string dir = openOld(s, song);
+        openOld(s, song);
         const WavBuffer now = s.bounce("old_song_bounce");
         const double d = worst(now, was);
         // -80 dBFS: other compilers round sin() and tanh() differently.
