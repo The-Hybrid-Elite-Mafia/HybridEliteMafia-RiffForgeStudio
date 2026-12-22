@@ -10,6 +10,8 @@
 namespace hem::ui {
 
 namespace {
+constexpr int kShortestTicks = PianoRollEditor::kStepTicks / 8;   // shortest note with SNAP off
+
 bool isBlackKey(int pitch) noexcept {
     switch (((pitch % 12) + 12) % 12) { case 1: case 3: case 6: case 8: case 10: return true; default: return false; }
 }
@@ -38,14 +40,25 @@ int PianoRollEditor::noteAt(const std::vector<hem::midi::Note>& notes, int pitch
     return -1;
 }
 
+int PianoRollEditor::tickAt(double x, int loopTicks) noexcept {
+    return std::clamp(static_cast<int>(std::lround((x - kGridX) / kGridW * loopTicks)), 0, loopTicks);
+}
+
+int PianoRollEditor::noteUnder(const std::vector<hem::midi::Note>& notes, double x, double y,
+                               int loopTicks) const noexcept {
+    const int hit = noteAt(notes, pitchAt(y), tickAt(x, loopTicks));
+    return hit >= 0 ? hit : noteAt(notes, pitchAt(y), stepAt(x, loopTicks) * kStepTicks);
+}
+
 bool PianoRollEditor::press(EngineGlue& glue, const ParamBus& bus, double x, double y) {
     if (!inGrid(x, y)) return false;
+    free_ = bus.get(ParamId::SessionSnap) < 0.5f;
     const int loop  = gridLoopTicks(glue);
     const int pitch = pitchAt(y);
-    const int tick  = stepAt(x, loop) * kStepTicks;
+    const int tick  = free_ ? std::min(tickAt(x, loop), loop - kShortestTicks) : stepAt(x, loop) * kStepTicks;
     const int tool  = static_cast<int>(std::lround(bus.get(ParamId::Piano_Tool)));
     auto& notes = glue.editPianoRoll();
-    const int hit = noteAt(notes, pitch, tick);
+    const int hit = noteUnder(notes, x, y, loop);
 
     if (tool == 1) {                                   // ERASE
         erasing_ = true;
@@ -89,14 +102,15 @@ void PianoRollEditor::move(EngineGlue& glue, double x, double y) {
     const int loop = gridLoopTicks(glue);
     if (erasing_) {
         if (!inGrid(x, y)) return;
-        const int hit = noteAt(notes, pitchAt(y), stepAt(x, loop) * kStepTicks);
+        const int hit = noteUnder(notes, x, y, loop);
         if (hit >= 0) { notes.erase(notes.begin() + hit); glue.pianoRollChanged(); }
         return;
     }
     if (dragNote_ < 0 || dragNote_ >= static_cast<int>(notes.size())) return;
     auto& n = notes[static_cast<std::size_t>(dragNote_)];
     const int endStep = stepAt(std::max(x, static_cast<double>(kGridX)), loop) + 1;
-    const int len = std::max(kStepTicks, endStep * kStepTicks - n.startTick) - 10;
+    const int len = free_ ? std::max(kShortestTicks, tickAt(x, loop) - n.startTick)
+                          : std::max(kStepTicks, endStep * kStepTicks - n.startTick) - 10;
     if (len != n.lengthTicks) { n.lengthTicks = len; glue.pianoRollChanged(); }
 }
 

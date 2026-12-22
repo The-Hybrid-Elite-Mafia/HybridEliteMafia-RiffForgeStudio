@@ -10,6 +10,7 @@
 #include "ui/ArrangeEditor.hpp"
 #include "ui/FaceFeed.hpp"
 #include "ui/FaceLayout.hpp"
+#include "ui/PianoRollView.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -134,11 +135,11 @@ struct Desk : Session {
     void  setKnob(int row, MixerField f, float v) { bus.set(mixerParam(bus.channelOfRow(row), f), v); tick(); }
     hem::vst::InsertChain& rack(int row) { return glue.channelInserts(bus.channelOfRow(row)); }
     const Vst3Plugin* loadGain(int row, double gain) {
-        std::string err;
-        if (!rack(row).load(0, std::string(HEM_VST3_FIXTURE_DIR) + "/HemTestGain.vst3", {}, err)) return nullptr;
-        rack(row).plugin(0)->setParameter(fx::kGainParam, gain);
-        rack(row).idle();
-        return rack(row).plugin(0);
+        Vst3Plugin* p = loadOnTrack(*this, bus.channelOfRow(row), 0, fx::kGainName);
+        if (p == nullptr) return nullptr;
+        p->setParameter(fx::kGainParam, gain);
+        tick();
+        return p;
     }
     // Everything an edit can change, as text.
     std::string song() {
@@ -202,10 +203,13 @@ void clipGates() {
               d.at(0).lengthSamples == 384000,
           "EDIT clips: the orange grips set the fade in and fade out",
           "in " + num(d.at(0).fadeInSamples) + ", out " + num(d.at(0).fadeOutSamples) + " samples");
+    d.setKnob(0, MixerField::Solo, 1.0f);
     const auto heard = d.listen(384000);
-    check(peak(heard, 0.0, 0.05) < 0.02 && peak(heard, 3.0, 4.0) > 0.2 && peak(heard, 7.95, 8.0) < 0.3,
+    d.setKnob(0, MixerField::Solo, 0.0f);
+    check(peak(heard, 0.0, 0.05) < 0.01 && peak(heard, 3.0, 4.0) > 0.14 && peak(heard, 7.95, 8.0) < 0.01,
           "EDIT clips: the fades can be heard",
-          "first 0.05 s " + num(peak(heard, 0.0, 0.05)) + ", middle " + num(peak(heard, 3.0, 4.0)));
+          "first 0.05 s " + num(peak(heard, 0.0, 0.05)) + ", middle " + num(peak(heard, 3.0, 4.0)) + ", last 0.05 s " +
+              num(peak(heard, 7.95, 8.0)));
     d.undo(); d.undo();
     check(!d.said.empty() && d.song() == start, "UNDO: fades come off", d.song());
 
@@ -246,6 +250,43 @@ void snapGates() {
     check(d.bus.get(ParamId::SessionSnap) >= 0.5f && d.at(0).timelineStartSamples == 0, "UNDO: switching SNAP is undone too", d.song());
     d.redo();
     check(!d.said.empty() && d.bus.get(ParamId::SessionSnap) < 0.5f, "REDO: and redone", d.song());
+}
+
+// The piano roll shows the same SNAP readout, so it has to mean the same.
+void rollSnapGates() {
+    using Roll = hem::ui::PianoRollEditor;
+    Desk d;
+    Roll roll;
+    const int loop = 32 * Roll::kStepTicks;
+    const auto draw = [&](double fromTick, double toTick, double y) {
+        const auto px = [&](double t) { return Roll::xOfTick(t, loop); };
+        d.history().beginDrag();
+        roll.press(d.glue, d.bus, px(fromTick), y);
+        for (int i = 1; i <= 8; ++i) { roll.move(d.glue, px(fromTick + (toTick - fromTick) * i / 8.0), y); d.tick(); }
+        roll.release();
+        d.history().endDrag();
+        d.tick();
+    };
+    const auto shown = [&] {
+        std::string s;
+        for (const auto& n : d.glue.pianoRoll()) s += std::to_string(n.startTick) + "+" + std::to_string(n.lengthTicks) + " ";
+        return s;
+    };
+    draw(290, 700, Roll::kGridY + 40);
+    check(shown() == "240+470 ", "SNAP on: a drawn note starts and ends on the grid", shown());
+    d.undo();
+    check(d.glue.pianoRoll().empty() && d.history().redoSteps() == 1, "UNDO: a note drawn in one go comes off in one go", shown());
+    d.snap(false);
+    draw(290, 700, Roll::kGridY + 40);
+    const auto notes = d.glue.pianoRoll();
+    check(notes.size() == 1 && std::abs(notes[0].startTick - 290) <= 3 &&
+              std::abs(notes[0].startTick + notes[0].lengthTicks - 700) <= 3,
+          "SNAP off: a drawn note starts and ends where the mouse was", shown());
+    // Back on: the note is still found where it is.
+    d.snap(true);
+    d.bus.set(ParamId::Piano_Tool, 1.0f);
+    draw(300, 300, Roll::kGridY + 40);
+    check(notes.size() == 1 && d.glue.pianoRoll().empty(), "SNAP on again: ERASE finds a note that is off the grid", shown());
 }
 
 void trackGates() {
@@ -392,8 +433,8 @@ void saveOpenGates() {
     const auto steps = d.history().undoSteps();
     d.history().deleteTrack(d.glue, d.bus, 1);
     d.tick();
-    check(steps == 7 && d.tracks() == 3, "SAVE/OPEN: seven edits and a deleted track are in the song",
-          std::to_string(steps) + " steps, " + d.song());
+    check(steps == 8 && d.tracks() == 3, "SAVE/OPEN: seven edits and a deleted track are in the song",
+          std::to_string(steps) + " steps (the first is adding the tracks), " + d.song());
     const auto song  = d.song();
     const auto sound = d.listen(10 * kSr);
     d.press(ParamId::FileSave, dir);
@@ -402,19 +443,19 @@ void saveOpenGates() {
     Desk e;
     e.press(ParamId::FileOpen, dir);
     e.tick();
-    check(saved && e.song() == song && steps == 7, "SAVE/OPEN: every edit is still there", e.song());
+    check(saved && e.song() == song && steps == 8, "SAVE/OPEN: every edit is still there", e.song());
     check(e.tracks() == 3 && std::fabs(e.knob(1, MixerField::Fader) - 0.5f) < 1e-6f && std::fabs(e.knob(2, MixerField::Pan) - 0.7f) < 1e-6f &&
               e.rack(0).occupiedCount() == 0 && e.rack(1).occupiedCount() == 1 && e.rack(2).occupiedCount() == 0 &&
               std::fabs(e.rack(1).plugin(0)->parameter(fx::kGainParam) - 0.35) < 1e-6,
           "SAVE/OPEN: knobs and plugins are on the right tracks after a delete");
-    check(steps == 7 && worst(e.listen(10 * kSr), sound) < 1e-6, "SAVE/OPEN: the opened song sounds the same",
+    check(steps == 8 && worst(e.listen(10 * kSr), sound) < 1e-6, "SAVE/OPEN: the opened song sounds the same",
           "biggest difference " + num(worst(e.listen(10 * kSr), sound)));
-    check(steps == 7 && worst(d.bounce("edit_bounce"), e.bounce("edit_bounce2")) < 1e-6, "SAVE/OPEN: and bounces the same");
-    check(steps == 7 && e.history().undoSteps() == 0, "SAVE/OPEN: an opened song starts with nothing to undo");
+    check(steps == 8 && worst(d.bounce("edit_bounce"), e.bounce("edit_bounce2")) < 1e-6, "SAVE/OPEN: and bounces the same");
+    check(steps == 8 && e.history().undoSteps() == 0, "SAVE/OPEN: an opened song starts with nothing to undo");
     std::size_t wavs = 0;
     std::error_code ec;
     for (const auto& f : fs::recursive_directory_iterator(dir, ec)) wavs += f.path().extension() == ".wav";
-    check(steps == 7 && wavs == 3, "SAVE/OPEN: the two halves of a split share one sound file", std::to_string(wavs) + " files for 3 recordings");
+    check(steps == 8 && wavs == 3, "SAVE/OPEN: the two halves of a split share one sound file", std::to_string(wavs) + " files for 3 recordings");
 }
 
 // Riff Lab repairs the riff on track 1; the edits made to it must survive.
@@ -511,7 +552,7 @@ void playingGates() {
             did  = e.run(d, static_cast<std::int64_t>(a));
             d.history().capture(d.glue, d.bus);
             p.run(kSr / 2);
-            undone = !d.history().undo(d.glue, d.bus).empty() && d.clips(0) == 1 && d.at(0).lengthSamples == 960000;
+            undone = d.history().undo(d.glue, d.bus).starts_with("[UNDO] Undid") && d.clips(0) == 1 && d.at(0).lengthSamples == 960000;
             p.run(kSr / 3);
             p.finish();
             jump = worstJump(p.left, a > 512 ? a - 512 : 0, p.left.size());
@@ -537,12 +578,13 @@ void untouchedGates() {
         p.run(9600);
         for (int i = 0; i < 40; ++i) {
             if (edit) {
-                if (i % 8 == 0)      done += hem::moveClip(d.tl(), id, 1, 4800 * i);
-                else if (i % 8 == 1) done += hem::splitClip(d.tl(), id, d.tl().track(1).clips()[0].clip.placement().timelineStartSamples + 90000) != 0;
-                else if (i % 8 == 2) done += hem::trimClipEnd(d.tl(), id, d.at(1).timelineStartSamples + 50000);
-                else if (i % 8 == 3) done += hem::setClipFades(d.tl(), id, 9000.0, 3000.0);
-                else if (i % 8 == 4) done += d.history().deleteTrack(d.glue, d.bus, 1);
-                else                 done += !d.history().undo(d.glue, d.bus).empty();
+                // Five edits, then five undos, four times over.
+                if (i % 10 == 0)      done += hem::moveClip(d.tl(), id, 1, 4800 * (i + 1));
+                else if (i % 10 == 1) done += hem::splitClip(d.tl(), id, d.at(1).timelineStartSamples + 90000) != 0;
+                else if (i % 10 == 2) done += hem::trimClipEnd(d.tl(), id, d.at(1).timelineStartSamples + 50000);
+                else if (i % 10 == 3) done += hem::setClipFades(d.tl(), id, 9000.0, 3000.0);
+                else if (i % 10 == 4) done += d.history().deleteTrack(d.glue, d.bus, 1);
+                else                  done += d.history().undo(d.glue, d.bus).starts_with("[UNDO] Undid");
             }
             p.run(2400);
         }
@@ -566,6 +608,7 @@ void runEditGates() {
     clipGates();
     trackGates();
     snapGates();
+    rollSnapGates();
     dropGates();
     saveOpenGates();
     riffGates();

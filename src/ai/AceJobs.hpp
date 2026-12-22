@@ -31,7 +31,8 @@ public:
         State       state = State::Empty;
         std::string file;            // local WAV once Ready
         std::string error;           // why it Failed
-        int         importedTrack = -1;   // timeline track it was imported to
+        int         importedTrack = -1;   // timeline track (row) it was imported to
+        std::uint64_t importedId = 0;     // that track, wherever it moves
         bool        importWhenReady = false;
     };
 

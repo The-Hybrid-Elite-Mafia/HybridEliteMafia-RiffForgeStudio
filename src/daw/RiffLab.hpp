@@ -19,6 +19,11 @@ namespace hem {
 // neutral (quantize 0, speed 1, tune 0, fine 0, no key correction) the
 // original clip comes straight back, bit for bit.
 //
+// Trims, splits, fades and moves of the riff stay: they are carried over
+// between the original and each repair, whose lengths can differ. A clip of
+// the riff that is moved to another track leaves the Riff Lab and keeps the
+// sound it had.
+//
 // The repaired riff is mono (the riff's channels mixed, then repaired once,
 // so both sides stay locked together), played on every channel.
 //
@@ -48,6 +53,11 @@ public:
     // (tests and offline tools only).
     void settle(Timeline& tl, const hem::dsp::RiffRepairParams& p, double bpm);
 
+    // The clip as it belongs in a project file. The knobs are saved too and
+    // repair the riff again on OPEN, so a clip of the riff on track `row`
+    // is saved with its original sound.
+    ClipOnTimeline asSaved(const ClipOnTimeline& clip, int row) const;
+
     // Forget the riff (NEW project): the next update() starts fresh.
     void reset();
 
@@ -59,13 +69,13 @@ private:
     };
     static Result render(std::shared_ptr<SourceBuffer> original,
                          hem::dsp::RiffRepairParams p, double bpm, int sampleRate);
-    void install(Timeline& tl, const std::shared_ptr<SourceBuffer>& buf);
+    // Every clip of the riff on track 1 plays shown_.
+    void putShown(Timeline& tl) const;
     static bool sameParams(const hem::dsp::RiffRepairParams& a,
                            const hem::dsp::RiffRepairParams& b) noexcept;
 
     std::shared_ptr<SourceBuffer> original_;   // the riff as it was recorded/imported
     std::shared_ptr<SourceBuffer> shown_;      // what the clip plays now
-    ClipPlacement                 originalPlacement_{};
     hem::dsp::RiffRepairParams    wanted_{};
     double                        wantedBpm_ = 120.0;
     bool                          haveWanted_ = false;

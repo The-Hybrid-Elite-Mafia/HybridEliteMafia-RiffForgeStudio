@@ -2,6 +2,8 @@
 
 #ifdef HEM_BUILD_UI
 
+#include "daw/ClipEdit.hpp"
+#include "ui/ArrangeEditor.hpp"
 #include "ui/ControlInput.hpp"
 #include "ui/EventPump.hpp"
 #include "ui/GpuCompositor.hpp"
@@ -39,6 +41,7 @@
 #include <filesystem>
 #include <future>
 #include <optional>
+#include <utility>
 
 namespace hem::ui {
 
@@ -85,6 +88,20 @@ struct App::Impl {
     hem::ui::PianoRollEditor    roll;           // Tab 4 note grid
     hem::ui::FaceFeed           face;           // readouts, meters, names on the plates
     bool                        rollDrag = false;
+    hem::ui::ArrangeEditor      arrange;        // Tab 1 clip editing
+    bool                        clipDrag = false;
+    int                         shownRow = 0;   // the selected track the lanes last scrolled to
+    // Files let go over the window, and where (window coordinates).
+    std::vector<std::string>    dropped;
+    double                      dropX = 0.0, dropY = 0.0;
+    // Keys pressed since the last full frame.
+    struct Keys { bool undo = false, redo = false, split = false, remove = false; } keys;
+    // Typing a new name for a track (double-click on its name).
+    std::uint64_t               renaming = 0;   // the track, 0 = nobody
+    bool                        renameFocus = false;
+    char                        renameBuf[128] = {};
+    int                         clickedRow = -1;
+    std::chrono::steady_clock::time_point clickedAt{};
     bool                        prevMouseDown = false;
     bool                        prevRightDown = false;
     double                      scrollNotches = 0.0;   // from the GLFW scroll callback
@@ -184,6 +201,12 @@ bool App::init() {
 
     // Installed before ImGui's backend, which chains to it.
     glfwSetWindowUserPointer(impl_->window, impl_.get());
+    glfwSetDropCallback(impl_->window, [](GLFWwindow* w, int count, const char** paths) {
+        if (auto* self = static_cast<Impl*>(glfwGetWindowUserPointer(w))) {
+            self->dropped.insert(self->dropped.end(), paths, paths + count);   // UTF-8, handled in frame()
+            glfwGetCursorPos(w, &self->dropX, &self->dropY);
+        }
+    });
     glfwSetScrollCallback(impl_->window, [](GLFWwindow* w, double, double dy) {
         if (auto* self = static_cast<Impl*>(glfwGetWindowUserPointer(w)))
             self->scrollNotches += dy;
@@ -316,6 +339,46 @@ void App::drawLyricEditor(int winW, int winH) {
     ImGui::PopStyleColor(4);
 }
 
+// A typing box right over the track's name. Enter or a click elsewhere
+// keeps the new name, Esc leaves the old one.
+void App::drawRenameBox(int winW, int winH) {
+    auto& tl = impl_->glue->timeline();
+    int row = -1;
+    for (int t = 0; t < tl.numTracks(); ++t)
+        if (tl.track(t).id() == impl_->renaming) row = t;
+    const int shown = row - impl_->face.state().firstTrack;
+    if (row < 0 || shown < 0 || shown >= layout::kArrTrackRows || impl_->currentTab != Tab::ArrangeRiffLab) {
+        impl_->renaming = 0;
+        return;
+    }
+    const auto& H    = layout::kArrTrackHeaders;
+    const int   rowH = H.h / layout::kArrTrackRows;
+    const float sx = static_cast<float>(winW) / static_cast<float>(kCanvasWidth);
+    const float sy = static_cast<float>(winH) / static_cast<float>(kCanvasHeight);
+    ImGui::SetNextWindowPos(ImVec2(static_cast<float>(H.x) * sx, static_cast<float>(H.y + shown * rowH + 6) * sy));
+    ImGui::SetNextWindowSize(ImVec2(static_cast<float>(H.w) * sx, 0.0f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(4.0f, 4.0f));
+    ImGui::Begin("##hem_rename", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                 ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoSavedSettings);
+    const bool first = std::exchange(impl_->renameFocus, false);
+    if (first) ImGui::SetKeyboardFocusHere();
+    ImGui::SetNextItemWidth(-1.0f);
+    const bool enter = ImGui::InputText("##name", impl_->renameBuf, sizeof impl_->renameBuf,
+                                        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    const bool left = ImGui::IsItemDeactivated();
+    ImGui::End();
+    ImGui::PopStyleVar();
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        impl_->renaming = 0;
+    } else if (enter || left) {
+        const std::string was = tl.track(row).name();
+        if (hem::renameTrack(tl, row, impl_->renameBuf))
+            impl_->statusLine = "[EDIT] Track '" + was + "' is now '" + tl.track(row).name() + "'.";
+        impl_->renaming = 0;
+    }
+}
+
 void App::drawPluginPicker() {
     // Centred, sized to the window, in the HEM colours.
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
@@ -323,8 +386,9 @@ void App::drawPluginPicker() {
     ImGui::SetNextWindowPos(ImVec2(disp.x * 0.5f, disp.y * 0.5f), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowFocus();
     char title[96];
+    const int row = impl_->glue->timeline().rowOfChannel(impl_->pickChannel);
     std::snprintf(title, sizeof title, "HEM PLUGIN RACK  -  track %d, insert slot %d###vst3picker",
-                  impl_->pickChannel + 1, impl_->pickSlot + 1);
+                  (row >= 0 ? row : impl_->pickChannel) + 1, impl_->pickSlot + 1);
     if (!ImGui::Begin(title, &impl_->pickerOpen, ImGuiWindowFlags_NoCollapse)) { ImGui::End(); return; }
 
     if (impl_->scanJob.valid()) {
@@ -577,6 +641,7 @@ void App::frame(bool pictureOnly) {
                        impl_->frameMsAvg > 0.0 ? impl_->frameMsAvg / 1000.0 : 1.0 / 60.0);
     impl_->face.state().aceOnline  = impl_->aceOnline;
     impl_->face.state().lyricsLive = true;
+    impl_->face.state().selectedClip = impl_->arrange.selectedClip();
     hem::ui::appendFace(*impl_->renderer, impl_->face.state(), impl_->bus, impl_->ops);
     if (impl_->useGpu) {
         // GPU: the graphics card assembles the picture from art it
@@ -612,9 +677,33 @@ void App::frame(bool pictureOnly) {
                        static_cast<double>(scrW > 0 ? scrW : (winW ? winW : 1));
     const double cy = my * static_cast<double>(hem::ui::kCanvasHeight) /
                        static_cast<double>(scrH > 0 ? scrH : (winH ? winH : 1));
-    bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
-    bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
     if (!pictureOnly) {
+        // Asking takes a quick click off GLFW's hands, so only frames that
+        // act on clicks may ask.
+        bool down = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS;
+        bool rdown = glfwGetMouseButton(impl_->window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS;
+        const bool onArrange = impl_->currentTab == hem::ui::Tab::ArrangeRiffLab;
+        // Files dropped from Explorer.
+        if (!impl_->dropped.empty()) {
+            const auto files = std::exchange(impl_->dropped, {});
+            const double toX = static_cast<double>(hem::ui::kCanvasWidth) / std::max(1, scrW);
+            const double toY = static_cast<double>(hem::ui::kCanvasHeight) / std::max(1, scrH);
+            auto& view = impl_->face.state();
+            view.tab = impl_->currentTab;
+            const auto spot = hem::ui::ArrangeEditor::spotAt(*impl_->glue, impl_->bus, view,
+                                                             impl_->dropX * toX, impl_->dropY * toY);
+            impl_->statusLine = hem::project::dropFiles(*impl_->glue, impl_->bus, files, spot.row, spot.start);
+        }
+        if (const auto keys = std::exchange(impl_->keys, {}); !down && !impl_->prevMouseDown) {
+            auto& glue = *impl_->glue;
+            std::string st;
+            if (keys.undo)  st = glue.history().undo(glue, impl_->bus);
+            if (keys.redo)  st = glue.history().redo(glue, impl_->bus);
+            if (keys.split && onArrange)
+                st = impl_->arrange.split(glue, impl_->bus, impl_->face.state(), cx, cy);
+            if (keys.remove && onArrange) st = impl_->arrange.remove(glue, impl_->bus);
+            if (!st.empty()) impl_->statusLine = std::move(st);
+        }
         hem::ui::PointerMods mods;
         mods.fine = glfwGetKey(impl_->window, GLFW_KEY_LEFT_SHIFT)  == GLFW_PRESS ||
                     glfwGetKey(impl_->window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS;
@@ -631,9 +720,7 @@ void App::frame(bool pictureOnly) {
             if (const auto* d = hem::ui::hitTest(impl_->currentTab, static_cast<int>(cx), static_cast<int>(cy))) {
                 const int p = static_cast<int>(d->param) - static_cast<int>(hem::ui::ParamId::Track_Vst3Slot1);
                 if (p >= 0 && p < hem::vst::InsertChain::kSlotCount) {
-                    const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
-                                              0, hem::ui::kMixerChannels - 1);
-                    auto st = hem::project::removePluginFromSlot(*impl_->glue, ch, p);
+                    auto st = hem::project::removePluginFromSlot(*impl_->glue, impl_->bus.selectedChannel(), p);
                     if (!st.empty()) impl_->statusLine = std::move(st);
                 }
             }
@@ -651,6 +738,11 @@ void App::frame(bool pictureOnly) {
             bool used = true;
             if (const int t = hem::ui::tabHit(impl_->currentTab, ix, iy); t >= 0) {
                 impl_->currentTab = all[t];
+            } else if (hem::ui::snapHit(impl_->currentTab, ix, iy)) {
+                const bool on = impl_->bus.get(hem::ui::ParamId::SessionSnap) < 0.5f;
+                impl_->bus.set(hem::ui::ParamId::SessionSnap, on ? 1.0f : 0.0f);
+                impl_->statusLine = on ? "[EDIT] SNAP on: edits land on the grid."
+                                       : "[EDIT] SNAP off: edits land where you let go.";
             } else if (hem::ui::audioPanelHit(impl_->currentTab, ix, iy)) {
                 impl_->showDevicePanel = !impl_->showDevicePanel;
             } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::browserTabHit(ix, iy) >= 0) {
@@ -664,21 +756,35 @@ void App::frame(bool pictureOnly) {
                 const auto plugins = impl_->scan->plugins();
                 const int idx = impl_->face.state().browserScroll + hem::ui::browserRowHit(ix, iy);
                 if (idx >= 0 && idx < static_cast<int>(plugins.size())) {
-                    const int ch = std::clamp(static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack))),
-                                              0, hem::ui::kMixerChannels - 1);
+                    const int ch = impl_->bus.selectedChannel();
                     auto& chain = impl_->glue->channelInserts(ch);
                     int slot = -1;
                     for (int k = 0; k < hem::vst::InsertChain::kSlotCount; ++k)
                         if (!chain.occupied(k)) { slot = k; break; }
                     const auto& d = plugins[static_cast<std::size_t>(idx)];
                     impl_->statusLine = slot < 0
-                        ? "[VST3] Track " + std::to_string(ch + 1) + " has all 6 insert slots full. Right-click a slot to empty it."
+                        ? "[VST3] The selected track has all 6 insert slots full. Right-click a slot to empty it."
                         : hem::project::loadPluginIntoSlot(*impl_->glue, ch, slot, d.modulePath, d.classUid);
                 }
             } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::trackRowHit(ix, iy) >= 0) {
-                const int row = hem::ui::trackRowHit(ix, iy);
-                if (row < impl_->glue->timeline().numTracks())
-                    impl_->bus.set(hem::ui::ParamId::Session_SelectedTrack, static_cast<float>(row));
+                const int row = impl_->face.state().firstTrack + hem::ui::trackRowHit(ix, iy);
+                if (row < impl_->glue->timeline().numTracks()) {
+                    impl_->bus.set(hem::ui::ParamId::Session_SelectedTrack,
+                                   static_cast<float>(std::min(row, hem::ui::kMixerChannels - 1)));
+                    impl_->arrange.pickTrack();
+                    // Twice in a row on one name: type a new one.
+                    const auto now = std::chrono::steady_clock::now();
+                    if (row == impl_->clickedRow && now - impl_->clickedAt < std::chrono::milliseconds(500)) {
+                        const auto& track = impl_->glue->timeline().track(row);
+                        impl_->renaming    = track.id();
+                        impl_->renameFocus = true;
+                        std::snprintf(impl_->renameBuf, sizeof impl_->renameBuf, "%s", track.name().c_str());
+                        impl_->clickedRow  = -1;
+                    } else {
+                        impl_->clickedRow = row;
+                        impl_->clickedAt  = now;
+                    }
+                }
             } else if (impl_->currentTab == hem::ui::Tab::ArrangeRiffLab && hem::ui::zoomButtonHit(ix, iy) >= 0) {
                 impl_->face.zoom(hem::ui::zoomButtonHit(ix, iy) == 1 ? 1 : -1);
             } else if (impl_->currentTab == hem::ui::Tab::ConsoleMixer && hem::ui::bankArrowHit(ix, iy) >= 0) {
@@ -712,15 +818,25 @@ void App::frame(bool pictureOnly) {
                         items.push_back(c.clip.name());
         }
         if (down && !impl_->prevMouseDown && !usedHotspot) {
+            if (onRoll) impl_->glue->history().capture(*impl_->glue, impl_->bus);
             impl_->rollDrag = onRoll && impl_->roll.press(*impl_->glue, impl_->bus, cx, cy);
-            if (!impl_->rollDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
+            if (impl_->rollDrag) impl_->glue->history().beginDrag();   // the whole stroke is one undo step
+            impl_->clipDrag = onArrange && impl_->arrange.press(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
+            if (!impl_->rollDrag && !impl_->clipDrag) impl_->input.press(impl_->currentTab, cx, cy, mods);
         } else if (down) {
-            if (impl_->rollDrag) impl_->roll.move(*impl_->glue, cx, cy);
-            else                 impl_->input.move(cx, cy, mods);
+            if (impl_->rollDrag)      impl_->roll.move(*impl_->glue, cx, cy);
+            else if (impl_->clipDrag) impl_->arrange.move(*impl_->glue, impl_->bus, impl_->face.state(), cx, cy);
+            else                      impl_->input.move(cx, cy, mods);
         } else if (impl_->prevMouseDown) {
-            if (impl_->rollDrag) impl_->roll.release();
-            else                 impl_->input.release();
-            impl_->rollDrag = false;
+            if (impl_->rollDrag) {
+                impl_->roll.release();
+                impl_->glue->history().endDrag();
+            } else if (impl_->clipDrag) {
+                impl_->arrange.release(*impl_->glue, impl_->bus);
+            } else {
+                impl_->input.release();
+            }
+            impl_->rollDrag = impl_->clipDrag = false;
         }
         // Right-click resets a knob/fader/slider to its default.
         if (rdown && !impl_->prevRightDown)
@@ -732,6 +848,18 @@ void App::frame(bool pictureOnly) {
             const int maxFirst = std::max(0, static_cast<int>(st.browserItems.size()) - hem::ui::browserVisibleRows());
             st.browserScroll = std::clamp(st.browserScroll + (impl_->scrollNotches > 0 ? -3 : 3), 0, maxFirst);
             impl_->scrollNotches = 0.0;
+        }
+        // Wheel over the track names scrolls the tracks, one per notch.
+        if (impl_->scrollNotches != 0.0 && onArrange &&
+            hem::ui::trackRowHit(static_cast<int>(cx), static_cast<int>(cy)) >= 0) {
+            impl_->face.scrollTracks(impl_->scrollNotches > 0 ? -1 : 1, impl_->glue->timeline().numTracks());
+            impl_->scrollNotches = 0.0;
+        }
+        // A track that was just picked (or came back by undo) is brought into view.
+        if (const int sel = static_cast<int>(std::lround(impl_->bus.get(hem::ui::ParamId::Session_SelectedTrack)));
+            sel != impl_->shownRow) {
+            impl_->shownRow = sel;
+            impl_->face.showTrack(sel, impl_->glue->timeline().numTracks());
         }
         // Wheel over the Arrange timeline scrolls it a bar per notch.
         if (impl_->scrollNotches != 0.0 && impl_->currentTab == hem::ui::Tab::ArrangeRiffLab &&
@@ -760,6 +888,19 @@ void App::frame(bool pictureOnly) {
         std::clamp(static_cast<float>(winH) / static_cast<float>(hem::ui::kCanvasHeight), 0.6f, 1.4f);
     ImGui::NewFrame();
 
+    // Editing keys, unless something is being typed.
+    if (const auto& io = ImGui::GetIO(); !io.WantTextInput) {
+        auto& k = impl_->keys;
+        const bool z = ImGui::IsKeyPressed(ImGuiKey_Z, true), y = ImGui::IsKeyPressed(ImGuiKey_Y, true);
+        if (io.KeyCtrl && !io.KeyAlt) {
+            k.undo = k.undo || (z && !io.KeyShift);
+            k.redo = k.redo || y || (z && io.KeyShift);
+        } else if (!io.KeyAlt) {
+            k.split  = k.split  || ImGui::IsKeyPressed(ImGuiKey_S, false);
+            k.remove = k.remove || ImGui::IsKeyPressed(ImGuiKey_Delete, false);
+        }
+    }
+
     ImGui::SetNextWindowPos(ImVec2(0, 0));
     ImGui::SetNextWindowSize(ImVec2(static_cast<float>(winW),
                                     static_cast<float>(winH)));
@@ -779,6 +920,8 @@ void App::frame(bool pictureOnly) {
         drawPluginPicker();
     if (impl_->currentTab == hem::ui::Tab::AceStepStudio)
         drawLyricEditor(winW, winH);
+    if (impl_->renaming != 0)
+        drawRenameBox(winW, winH);
 
     // Status strip.
     if (!impl_->statusLine.empty()) {

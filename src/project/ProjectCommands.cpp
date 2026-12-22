@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <sstream>
 
@@ -66,6 +67,7 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
                             std::vector<std::string>& lost) {
     HemProject p;
     p.bpm = static_cast<double>(bus.get(hem::ui::ParamId::SessionBpm));
+    std::map<const hem::SourceBuffer*, std::string> written;   // the pieces of a split share one file
     for (int i = 0; i < glue.timeline().numTracks(); ++i) {
         const auto& t = glue.timeline().track(i);
         TrackEntry e;
@@ -78,18 +80,20 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
         p.tracks.push_back(std::move(e));
 
         int ci = 0;
-        for (const auto& cot : t.clips()) {
+        for (const auto& shown : t.clips()) {
+            if (!shown.source) continue;
+            const hem::ClipOnTimeline cot = glue.riffLab().asSaved(shown, i);
             const auto& src = cot.source;
-            if (!src || src->frames() == 0) continue;
-            const std::string fname =
-                "t" + std::to_string(i) + "_c" + std::to_string(ci) + ".wav";
-            const std::string abs = clipsDir + "/" + fname;
-
-            WavBuffer wb;
-            wb.sampleRate  = src->sampleRate;
-            wb.numChannels = src->numChannels;
-            wb.channels    = src->channels;
-            if (!writeWav(abs, wb, WavFormat::Float32)) lost.push_back(cot.clip.name());
+            if (src->frames() == 0) continue;
+            std::string& fname = written[src.get()];
+            if (fname.empty()) {
+                fname = "t" + std::to_string(i) + "_c" + std::to_string(ci) + ".wav";
+                WavBuffer wb;
+                wb.sampleRate  = src->sampleRate;
+                wb.numChannels = src->numChannels;
+                wb.channels    = src->channels;
+                if (!writeWav(clipsDir + "/" + fname, wb, WavFormat::Float32)) lost.push_back(cot.clip.name());
+            }
 
             AudioClipEntry ce;
             ce.trackIndex           = i;
@@ -128,7 +132,11 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     for (int id = 0; id < 2048; ++id) {
         const auto pid = static_cast<hem::ui::ParamId>(id);
         if (!isSavedSetting(pid)) continue;
-        const float v = bus.get(pid);
+        // Track knobs go by row: an opened song has its tracks on channels 1, 2, 3...
+        const bool track = hem::ui::isMixerParam(pid) && hem::ui::mixerStripOf(pid) < hem::ui::kMixerChannels;
+        const float v = bus.get(track ? hem::ui::mixerParam(bus.channelOfRow(hem::ui::mixerStripOf(pid)),
+                                                            hem::ui::mixerFieldOf(pid))
+                                      : pid);
         // Keys on the forged instrument, but nothing is forged: don't save silent keys.
         if (pid == hem::ui::ParamId::Phys_Mode && v >= 2.5f && p.forgeLayers.empty()) continue;
         p.params.push_back({id, v});
@@ -149,6 +157,17 @@ HemProject snapshotFromGlue(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     return p;
 }
 
+// A sound file, ready to go on the timeline. Null if it cannot be read.
+std::shared_ptr<hem::SourceBuffer> loadSource(const std::string& path, int sampleRate) {
+    WavBuffer wav = readAudioFile(path);
+    if (wav.numFrames() == 0) return nullptr;
+    auto src = std::make_shared<hem::SourceBuffer>();
+    src->sampleRate  = sampleRate;
+    src->numChannels = wav.numChannels;
+    src->channels    = hem::dsp::resampleChannels(std::move(wav.channels), wav.sampleRate, sampleRate);
+    return src;
+}
+
 // Replace the timeline with the project's tracks and clips. The new
 // content is assembled off to the side and swapped in with one publish,
 // so the audio thread plays either the old project or the complete new
@@ -164,18 +183,16 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         fresh.track(idx).setMute(p.tracks[i].muted);
         fresh.track(idx).setSolo(p.tracks[i].solo);
     }
+    std::map<std::string, std::shared_ptr<hem::SourceBuffer>> loaded;   // clips of one file share its sound
     for (const auto& c : p.audioClips) {
         if (c.trackIndex < 0 || c.trackIndex >= fresh.numTracks()) continue;
         const std::filesystem::path stored(c.wavPath);
         const std::string path = stored.is_absolute()
             ? stored.string()
             : (std::filesystem::path(projFileDir) / stored).string();
-        auto wav = readAudioFile(path);
-        if (wav.numFrames() == 0) continue;
-        auto src = std::make_shared<hem::SourceBuffer>();
-        src->sampleRate  = fresh.sampleRate();
-        src->numChannels = wav.numChannels;
-        src->channels    = hem::dsp::resampleChannels(std::move(wav.channels), wav.sampleRate, fresh.sampleRate());
+        auto& src = loaded[path];
+        if (!src) src = loadSource(path, fresh.sampleRate());
+        if (!src) continue;
         hem::ClipPlacement pl;
         pl.timelineStartSamples = c.timelineStartSamples;
         pl.lengthSamples        = c.lengthSamples;
@@ -184,7 +201,7 @@ void restoreClipsIntoGlue(const HemProject& p, hem::ui::EngineGlue& glue,
         pl.fadeInSamples        = c.fadeInSamples;
         pl.fadeOutSamples       = c.fadeOutSamples;
         pl.looped               = c.looped;
-        fresh.track(c.trackIndex).addClip(std::move(src), pl, c.name);
+        fresh.track(c.trackIndex).addClip(src, pl, c.name);
     }
     glue.timeline().assignTracksFrom(fresh);
 
@@ -232,31 +249,6 @@ std::string joined(const std::vector<std::string>& parts) {
     return s;
 }
 
-// Mono-mix the first audio clip found on track `trackIdx`. Returns an
-// empty vector if the track or clip is missing.
-std::vector<float> firstClipMono(hem::ui::EngineGlue& glue, int trackIdx) {
-    auto& tl = glue.timeline();
-    if (trackIdx < 0 || trackIdx >= tl.numTracks()) return {};
-    for (const auto& cot : tl.track(trackIdx).clips()) {
-        const auto& src = cot.source;
-        if (!src || src->frames() == 0 || src->channels.empty()) continue;
-        const std::size_t n = static_cast<std::size_t>(src->frames());
-        std::vector<float> mono(n, 0.0f);
-        const int ch = src->numChannels > 0 ? src->numChannels : 1;
-        for (int c = 0; c < ch && c < static_cast<int>(src->channels.size()); ++c) {
-            const auto& data = src->channels[c];
-            const std::size_t m = std::min(n, data.size());
-            for (std::size_t i = 0; i < m; ++i) mono[i] += data[i];
-        }
-        if (ch > 1) {
-            const float inv = 1.0f / static_cast<float>(ch);
-            for (auto& v : mono) v *= inv;
-        }
-        return mono;
-    }
-    return {};
-}
-
 hem::dsp::RiffRepairParams riffParamsFromBus(hem::ui::ParamBus& bus) {
     return hem::ui::EngineGlue::riffParams(bus);
 }
@@ -269,7 +261,7 @@ std::string runRiffExtract(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     const bool pianoBtn = bus.consume(hem::ui::ParamId::Piano_ExtractFromAudio);
     if (!riffBtn && !pianoBtn) return {};
 
-    const std::vector<float> mono = firstClipMono(glue, 0);
+    const std::vector<float> mono = glue.trackOneMono();
     if (mono.empty())
         return "[MIDI] Extract: no audio clip on track 1 to analyze.";
 
@@ -323,7 +315,7 @@ std::string runForgeExport(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
         layers.push_back(std::move(layer));
     }
     if (layers.empty()) {
-        const std::vector<float> mono = firstClipMono(glue, 0);
+        const std::vector<float> mono = glue.trackOneMono();
         if (mono.empty())
             return "[FORGE] Export: load a layer (or put audio on track 1) first.";
         hem::instruments::ForgedLayerInput layer;
@@ -364,8 +356,57 @@ std::string commitLiveTake(hem::ui::EngineGlue& glue, const hem::ui::ParamBus& b
     return buf;
 }
 
-std::string dropFiles(hem::ui::EngineGlue&, hem::ui::ParamBus&, const std::vector<std::string>&, int, std::int64_t) {
-    return {};
+namespace {
+
+struct ImportResult { int audio = 0, midi = 0; std::string bad; };
+
+// Bring files into the song. Sound files land at song sample `start`: the
+// first on track `row` if there is one, the rest each on a new track. MIDI
+// files go into the piano roll (Tab 4).
+ImportResult importFiles(hem::ui::EngineGlue& glue, const std::vector<std::string>& files,
+                         int row, std::int64_t start) {
+    ImportResult r;
+    auto& tl = glue.timeline();
+    for (const auto& f : files) {
+        const std::filesystem::path fp(f);
+        const auto refuse = [&] { r.bad += (r.bad.empty() ? "" : ", ") + fp.filename().string(); };
+        std::string ext = fp.extension().string();
+        for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext == ".mid" || ext == ".midi") {
+            hem::midi::MidiFile mf;
+            if (mf.readFromFile(f) && !mf.notes().empty()) { glue.setPianoRoll(mf.notes()); ++r.midi; }
+            else refuse();
+            continue;
+        }
+        // Decode first, so a file that can't be read leaves no empty track.
+        auto src = isImportableAudio(f) ? loadSource(f, tl.sampleRate()) : nullptr;
+        if (!src) { refuse(); continue; }
+        const int onto = row >= 0 && row < tl.numTracks() && r.audio == 0 ? row : tl.addTrack(fp.stem().string());
+        if (onto < 0) { refuse(); continue; }
+        hem::ClipPlacement pl;
+        pl.timelineStartSamples = start;
+        pl.lengthSamples        = src->frames();
+        if (tl.addClipToTrack(onto, std::move(src), pl, fp.filename().string())) ++r.audio;
+    }
+    return r;
+}
+
+} // namespace
+
+std::string dropFiles(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
+                      const std::vector<std::string>& files, int row, std::int64_t start) {
+    if (files.empty()) return {};
+    glue.history().capture(glue, bus);   // what was there before is one undo step away
+    const bool onTrack = row >= 0 && row < glue.timeline().numTracks();
+    const ImportResult r = importFiles(glue, files, row, start);
+    glue.history().capture(glue, bus);
+    std::string msg = "[DROP]";
+    if (r.audio > 0)
+        msg += " " + std::to_string(r.audio) + " sound file(s) added" +
+               (onTrack ? ", the first on track " + std::to_string(row + 1) : std::string(" on new tracks")) + ".";
+    if (r.midi > 0)      msg += " MIDI -> piano roll.";
+    if (!r.bad.empty())  msg += " Can't use: " + r.bad + ". Drop WAV, MP3, FLAC or MIDI files.";
+    return msg;
 }
 
 std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
@@ -387,6 +428,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         clearPluginSlots(glue);
         glue.aceLyrics() = hem::ui::EngineGlue::defaultAceLyrics();
         bus.resetToDefaults();
+        glue.history().reset(glue, bus);
         return "[FILE] New project (removed " + std::to_string(tracks) +
                " track(s), controls back to defaults).";
     }
@@ -403,6 +445,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         const std::string clipsAbs = parent + "/" + base + "_clips";
         std::filesystem::create_directories(clipsAbs, ec);
         std::vector<std::string> lost;
+        glue.history().finishClosing(glue, bus);
         auto p = snapshotFromGlue(glue, bus, clipsAbs, base + "_clips", lost);
         collectPluginSlots(glue, p);
         if (!p.writeToFile(path)) return "[FILE] Save FAILED to " + path;
@@ -424,6 +467,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         bool ok = false;
         auto p = HemProject::loadFromFile(pick.string(), &ok);
         if (!ok) return "[FILE] Open FAILED: " + pick.string();
+        glue.history().finishClosing(glue, bus);
         bus.set(hem::ui::ParamId::SessionBpm, static_cast<float>(p.bpm));
         restoreClipsIntoGlue(p, glue, pick.parent_path().string());
         // Control settings (files from before PARM existed keep the current ones).
@@ -434,6 +478,7 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         if (p.hasAceLyrics) glue.aceLyrics() = p.aceLyrics;
         const std::string forged = restoreForgeLayers(p, glue, bus, pick.parent_path().string());
         const std::string plugs = restorePluginSlots(glue, p);
+        glue.history().reset(glue, bus);
         return "[FILE] Opened " + pick.string() +
                " (" + std::to_string(p.tracks.size()) + " tracks, " +
                std::to_string(p.audioClips.size()) + " clips" + forged +
@@ -470,39 +515,11 @@ std::string dispatchFileCommands(hem::ui::EngineGlue& glue,
         const std::vector<std::string> files = importMedia(projectDir);
         if (files.empty())
             return "[FILE] Import: no files chosen.";
-        auto& tl = glue.timeline();
-        int imported = 0, midi = 0, failed = 0;
-        for (const auto& f : files) {
-            const std::filesystem::path fp(f);
-            std::string ext = fp.extension().string();
-            for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (ext == ".mid" || ext == ".midi") {
-                // A MIDI file goes into the piano roll (Tab 4).
-                hem::midi::MidiFile mf;
-                if (mf.readFromFile(f) && !mf.notes().empty()) {
-                    glue.setPianoRoll(mf.notes());
-                    ++midi;
-                }
-                continue;
-            }
-            if (!isImportableAudio(f)) continue;
-            // Decode first, so a file that can't be read leaves no empty track.
-            WavBuffer wav = readAudioFile(f);
-            if (wav.numFrames() == 0) { ++failed; continue; }
-            const int idx = tl.addTrack(fp.stem().string());
-            if (idx < 0) break;
-            auto src = std::make_shared<hem::SourceBuffer>();
-            src->sampleRate  = tl.sampleRate();
-            src->numChannels = wav.numChannels;
-            src->channels    = hem::dsp::resampleChannels(std::move(wav.channels), wav.sampleRate, tl.sampleRate());
-            hem::ClipPlacement pl;
-            pl.lengthSamples = src->frames();
-            if (tl.addClipToTrack(idx, std::move(src), pl, fp.filename().string())) ++imported;
-        }
-        std::string msg = "[FILE] Imported " + std::to_string(imported) +
+        const ImportResult r = importFiles(glue, files, -1, 0);
+        std::string msg = "[FILE] Imported " + std::to_string(r.audio) +
                           " song/stem file(s) of " + std::to_string(files.size()) + " chosen.";
-        if (failed > 0) msg += " " + std::to_string(failed) + " could not be read.";
-        if (midi > 0) msg += " MIDI -> piano roll.";
+        if (!r.bad.empty()) msg += " Could not be read: " + r.bad + ".";
+        if (r.midi > 0) msg += " MIDI -> piano roll.";
         return msg;
     }
 
@@ -615,7 +632,7 @@ namespace {
 // Track 1's riff as 16-bit WAV bytes (what LAUNCH sends when Audio
 // Influence is up, and what SEND RIFF always sends).
 std::vector<std::uint8_t> trackOneWav(hem::ui::EngineGlue& glue) {
-    const std::vector<float> mono = firstClipMono(glue, 0);
+    const std::vector<float> mono = glue.trackOneMono();
     if (mono.empty()) return {};
     WavBuffer wb;
     wb.sampleRate  = static_cast<int>(glue.timeline().sampleRate());
@@ -629,7 +646,7 @@ bool riffWanted(hem::ui::ParamBus& bus) {
 } // namespace
 
 std::string aceRequestSummary(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus) {
-    const bool riff = riffWanted(bus) && !firstClipMono(glue, 0).empty();
+    const bool riff = riffWanted(bus) && !glue.trackOneMono().empty();
     const auto req = buildAceReleaseRequest(glue, bus, riff ? std::vector<std::uint8_t>{1} : std::vector<std::uint8_t>{});
     hem::ai::TagSet t = req.tags;
     t.applyHemVocalRules();
@@ -671,6 +688,14 @@ std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     jobs.setOutputDir(projectDir);
     std::string status = jobs.poll();
     auto& tl = glue.timeline();
+    // Where each imported stem's track is now (it may have moved or gone).
+    for (int row = 0; row < AceJobs::kStems; ++row) {
+        auto& st = jobs.stem(row);
+        if (st.importedId == 0) continue;
+        st.importedTrack = -1;
+        for (int t = 0; t < tl.numTracks(); ++t)
+            if (tl.track(t).id() == st.importedId) st.importedTrack = t;
+    }
 
     auto importStem = [&](int row) -> std::string {
         auto& st = jobs.stem(row);
@@ -678,9 +703,10 @@ std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
         if (idx < 0) return "[ACE] No room for another track.";
         if (!tl.importWav(idx, st.file, 0)) return "[ACE] Could not read " + st.file;
         st.importedTrack = idx;
+        st.importedId    = tl.track(idx).id();
         // The row's fader becomes that track's fader.
-        if (idx < hem::ui::kMixerChannels)
-            bus.set(hem::ui::mixerParam(idx, hem::ui::MixerField::Fader),
+        if (const int ch = tl.track(idx).channel(); ch < hem::ui::kMixerChannels)
+            bus.set(hem::ui::mixerParam(ch, hem::ui::MixerField::Fader),
                     bus.get(static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Ace_Stem1_Fader) + row * 2)));
         return std::string("[ACE] Imported ") + AceJobs::stemName(row) + " to track " + std::to_string(idx + 1) + " at Bar 1.";
     };
@@ -730,9 +756,9 @@ std::string runAceStudio(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus,
     // Stem faders follow onto the imported tracks' channel faders.
     for (int row = 0; row < AceJobs::kStems; ++row) {
         const int t = jobs.stem(row).importedTrack;
-        if (t < 0 || t >= hem::ui::kMixerChannels) continue;
+        if (t < 0 || t >= tl.numTracks() || tl.track(t).channel() >= hem::ui::kMixerChannels) continue;
         const float v = bus.get(static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Ace_Stem1_Fader) + row * 2));
-        bus.set(hem::ui::mixerParam(t, hem::ui::MixerField::Fader), v);
+        bus.set(hem::ui::mixerParam(tl.track(t).channel(), hem::ui::MixerField::Fader), v);
     }
     return status;
 }

@@ -44,6 +44,7 @@ struct FaceState {
     struct TrackRow { std::string name; std::vector<Clip> clips; };
     std::vector<TrackRow> tracks;
     int    firstTrack = 0;             // first row shown (wheel over the names)
+    int    moreTracks = 0;             // tracks that do not fit in the six rows
     std::uint64_t selectedClip = 0;    // drawn with its grips
     int    selectedTrack = 0;
     double playhead = -1.0;            // 0..1 of the view, < 0 = hidden

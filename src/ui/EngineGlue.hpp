@@ -154,7 +154,7 @@ public:
     // The Riff Lab knob values as repair settings (session key included).
     static hem::dsp::RiffRepairParams riffParams(const ParamBus& bus) noexcept;
     // Wait for a running Riff Lab render and install it (tests / tools).
-    void settleRiffLab(const ParamBus& bus);
+    void settleRiffLab(ParamBus& bus);
 
     // A status line from the last sync() worth showing, or "" (clears it).
     std::string takeStatus() { std::string s; s.swap(status_); return s; }

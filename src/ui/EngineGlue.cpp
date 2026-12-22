@@ -6,6 +6,7 @@
 #include <cstdio>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <memory>
@@ -99,7 +100,30 @@ EngineGlue::StripParams EngineGlue::strip(int s) const noexcept {
     p.eqLf  = a.eqLf.load(std::memory_order_relaxed);
     p.auxA  = a.auxA.load(std::memory_order_relaxed);
     p.auxB  = a.auxB.load(std::memory_order_relaxed);
+    // The channel of a track that was just deleted (see SongHistory).
+    if (s < kMixerChannels)
+        if (const int c = closing_[static_cast<std::size_t>(s)].load(std::memory_order_relaxed); c != 0) {
+            p.solo = false;
+            p.mute = p.mute || c == static_cast<int>(Closing::Silent);
+        }
     return p;
+}
+
+void EngineGlue::setChannelClosing(int channel, Closing c) noexcept {
+    closing_[static_cast<std::size_t>(channel)].store(static_cast<int>(c), std::memory_order_relaxed);
+}
+
+void EngineGlue::publishRows(ParamBus& bus) const {
+    std::array<int, kMixerChannels> order{};
+    timeline_.channelOrder(order);
+    // With more than 32 tracks a row can wait a moment for a channel of the
+    // mixer; until then it shows one that nobody else shows.
+    for (int row = 0; row < kMixerChannels; ++row) {
+        int& ch = order[static_cast<std::size_t>(row)];
+        for (int c = 0; ch >= kMixerChannels && c < kMixerChannels; ++c)
+            if (std::find(order.begin(), order.end(), c) == order.end()) ch = c;
+        bus.setRowChannel(row, ch);
+    }
 }
 
 EngineGlue::AudioParams EngineGlue::audioSnapshot() const noexcept {
@@ -479,10 +503,11 @@ std::vector<std::string> EngineGlue::copyInsertsFrom(const EngineGlue& other) {
             problems.push_back((p.missing ? "WITHOUT " : "CHECK the settings of ") + p.plugin + " (" +
                                where + ", slot " + std::to_string(p.slot + 1) + "): " + p.reason);
     };
-    for (int ch = 0; ch < kMixerChannels && ch < timeline_.numTracks(); ++ch) {
-        if (timeline_.track(ch).mute() || strip(ch).mute) continue;
+    for (int row = 0; row < timeline_.numTracks(); ++row) {
+        const int ch = timeline_.track(row).channel();
+        if (ch >= kMixerChannels || timeline_.track(row).mute() || strip(ch).mute) continue;
         const auto i = static_cast<std::size_t>(ch);
-        copyRack(channelInserts_[i], other.channelInserts_[i], "track " + std::to_string(ch + 1));
+        copyRack(channelInserts_[i], other.channelInserts_[i], "track " + std::to_string(row + 1));
     }
     copyRack(masterInserts_, other.masterInserts_, "master");
     return problems;
@@ -600,11 +625,14 @@ hem::dsp::RiffRepairParams EngineGlue::riffParams(const ParamBus& bus) noexcept 
     return p;
 }
 
-void EngineGlue::settleRiffLab(const ParamBus& bus) {
+void EngineGlue::settleRiffLab(ParamBus& bus) {
+    history_.capture(*this, bus);
     riffLab_.settle(timeline_, riffParams(bus), static_cast<double>(bus.get(ParamId::SessionBpm)));
+    history_.absorb(*this, bus);
 }
 
 void EngineGlue::sync(ParamBus& bus) {
+    history_.update(*this, bus);
     transport_.setBpm(bus.get(ParamId::SessionBpm));
     if (bus.consume(ParamId::TransportPlay))
         transport_.setState(hem::Transport::State::Playing);
@@ -712,10 +740,12 @@ void EngineGlue::sync(ParamBus& bus) {
     syncForge(bus);
     syncKeyboard(bus);
 
+    if (history_.dragging()) return;   // the riff may be what is being dragged
     if (std::string s = riffLab_.update(timeline_, riffParams(bus),
                                         static_cast<double>(bus.get(ParamId::SessionBpm)));
         !s.empty())
         status_ = std::move(s);
+    history_.absorb(*this, bus);       // a re-rendered riff is not an edit
 }
 
 void EngineGlue::syncKeyboard(ParamBus& bus) {
@@ -758,7 +788,3 @@ void EngineGlue::syncKeyboard(ParamBus& bus) {
 }
 
 } // namespace hem::ui
-namespace hem::ui {
-void EngineGlue::publishRows(ParamBus&) const {}
-void EngineGlue::setChannelClosing(int, Closing) noexcept {}
-}

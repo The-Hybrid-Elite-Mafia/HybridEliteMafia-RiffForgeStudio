@@ -7,14 +7,16 @@
 
 #include <algorithm>
 #include <cmath>
+#include <array>
 #include <cstdlib>
 
 namespace hem::project {
 
 namespace {
-int selectedChannel(const hem::ui::ParamBus& bus) {
-    const int t = static_cast<int>(std::lround(bus.get(hem::ui::ParamId::Session_SelectedTrack)));
-    return std::clamp(t, 0, hem::ui::kMixerChannels - 1);
+// "Track 3" for a mixer channel: the row its track is on.
+std::string trackLabel(const hem::ui::EngineGlue& glue, int channel) {
+    const int row = glue.timeline().rowOfChannel(channel);
+    return std::to_string((row >= 0 ? row : channel) + 1);
 }
 } // namespace
 
@@ -23,7 +25,7 @@ SlotClick takeSlotClick(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus) {
     for (int i = 0; i < hem::vst::InsertChain::kSlotCount; ++i) {
         const auto p = static_cast<hem::ui::ParamId>(static_cast<int>(hem::ui::ParamId::Track_Vst3Slot1) + i);
         if (!bus.consume(p)) continue;
-        c.channel = selectedChannel(bus);
+        c.channel = bus.selectedChannel();
         c.slot = i;
         auto& chain = glue.channelInserts(c.channel);
         if (auto* pl = chain.plugin(i)) {
@@ -33,7 +35,7 @@ SlotClick takeSlotClick(hem::ui::EngineGlue& glue, hem::ui::ParamBus& bus) {
                 c.status = "[VST3] " + pl->name() + (open ? ": window open." : ": window closed.");
                 if (!err.empty()) c.status = "[VST3] " + pl->name() + ": " + err;
             } else {
-                c.status = "[VST3] Track " + std::to_string(c.channel + 1) + " slot " +
+                c.status = "[VST3] Track " + trackLabel(glue, c.channel) + " slot " +
                            std::to_string(i + 1) + ": " + pl->name() + " (plugin windows open on Windows only).";
             }
         } else {
@@ -49,11 +51,11 @@ std::string loadPluginIntoSlot(hem::ui::EngineGlue& glue, int channel, int slot,
     std::string err;
     auto& chain = glue.channelInserts(channel);
     if (!chain.load(slot, module, classUid, err))
-        return "[VST3] Could not load into track " + std::to_string(channel + 1) + " slot " +
+        return "[VST3] Could not load into track " + trackLabel(glue, channel) + " slot " +
                std::to_string(slot + 1) + ": " + err;
     const auto* pl = chain.plugin(slot);
     return "[VST3] Loaded " + (pl ? pl->name() : module.filename().string()) + " on track " +
-           std::to_string(channel + 1) + ", slot " + std::to_string(slot + 1) + ".";
+           trackLabel(glue, channel) + ", slot " + std::to_string(slot + 1) + ".";
 }
 
 std::string removePluginFromSlot(hem::ui::EngineGlue& glue, int channel, int slot) {
@@ -62,7 +64,7 @@ std::string removePluginFromSlot(hem::ui::EngineGlue& glue, int channel, int slo
     if (!pl) return {};
     const std::string name = pl->name();
     chain.remove(slot);
-    return "[VST3] Removed " + name + " from track " + std::to_string(channel + 1) +
+    return "[VST3] Removed " + name + " from track " + trackLabel(glue, channel) +
            ", slot " + std::to_string(slot + 1) + ".";
 }
 
@@ -79,7 +81,12 @@ std::optional<hem::vst::PluginDescription> headlessPick() {
 }
 
 void collectPluginSlots(hem::ui::EngineGlue& glue, HemProject& p) {
-    for (int ch = 0; ch < hem::ui::kMixerChannels; ++ch) {
+    // By row: an opened song has its tracks on channels 1, 2, 3...
+    std::array<int, hem::ui::kMixerChannels> order{};
+    glue.timeline().channelOrder(order);
+    for (int row = 0; row < hem::ui::kMixerChannels; ++row) {
+        const int ch = order[static_cast<std::size_t>(row)];
+        if (ch >= hem::ui::kMixerChannels) continue;
         auto& chain = glue.channelInserts(ch);
         for (int s = 0; s < hem::vst::InsertChain::kSlotCount; ++s) {
             const auto* pl = chain.plugin(s);
@@ -87,7 +94,7 @@ void collectPluginSlots(hem::ui::EngineGlue& glue, HemProject& p) {
             Vst3SlotEntry e;
             e.pluginId   = pl->classUid();
             e.modulePath = pl->modulePath().string();
-            e.channel    = ch;
+            e.channel    = row;
             e.slot       = s;
             e.bypassed   = chain.bypassed(s);
             e.wetMix     = chain.wetMix(s);

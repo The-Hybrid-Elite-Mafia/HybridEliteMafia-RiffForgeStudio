@@ -29,6 +29,9 @@ public:
     // While the song plays the view pages along with the playhead.
     void scrollBars(int bars) noexcept;
     void zoom(int dir) noexcept;          // -1 zoom out (more bars), +1 in
+    // Six tracks fit: scroll by whole rows, or to where a row can be seen.
+    void scrollTracks(int rows, int numTracks) noexcept;
+    void showTrack(int row, int numTracks) noexcept;
 
 private:
     const std::vector<float>& peaksOf(const std::vector<float>& mono, std::size_t offset,

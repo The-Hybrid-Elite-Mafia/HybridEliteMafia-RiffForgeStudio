@@ -42,6 +42,7 @@ public:
     //         Click on a note and drag = change its length.
     //   ERASE click or drag over notes = remove them.
     //   CHORD click = a three-note chord of the session key on that cell.
+    // With SNAP off, notes start and end where the mouse is, not on 1/16s.
     // Returns true when the press landed on the grid (and was used).
     bool press(EngineGlue& glue, const ParamBus& bus, double x, double y);
     void move(EngineGlue& glue, double x, double y);
@@ -66,10 +67,14 @@ public:
 
 private:
     int  noteAt(const std::vector<hem::midi::Note>& notes, int pitch, int tick) const noexcept;
+    static int tickAt(double x, int loopTicks) noexcept;   // exact, no grid
+    // The note under the mouse, or else the one in its 1/16 cell.
+    int  noteUnder(const std::vector<hem::midi::Note>& notes, double x, double y, int loopTicks) const noexcept;
 
     int  lowPitch_  = 48;      // C3 at the bottom row
     int  dragNote_  = -1;      // note being lengthened
     bool erasing_   = false;
+    bool free_      = false;   // SNAP was off at the press
 };
 
 } // namespace hem::ui

@@ -51,6 +51,15 @@ void FaceFeed::scrollBars(int bars) noexcept {
     s_.viewStartBar = std::max(0, s_.viewStartBar + bars);
 }
 
+void FaceFeed::scrollTracks(int rows, int numTracks) noexcept {
+    s_.firstTrack = std::clamp(s_.firstTrack + rows, 0, std::max(0, numTracks - layout::kArrTrackRows));
+}
+
+void FaceFeed::showTrack(int row, int numTracks) noexcept {
+    s_.firstTrack = std::clamp(s_.firstTrack, row - layout::kArrTrackRows + 1, std::max(0, row));
+    scrollTracks(0, numTracks);
+}
+
 void FaceFeed::zoom(int dir) noexcept {
     static constexpr int kSteps[] = {4, 8, 13, 16, 26, 32, 52, 64, 104, 128};
     int i = 0;
@@ -88,7 +97,10 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
     };
     follow(s.masterL, m.masterL);
     follow(s.masterR, m.masterR);
-    for (std::size_t i = 0; i < s.strip.size(); ++i) follow(s.strip[i], m.strip[i]);
+    // Shown by row, like the strips themselves.
+    for (int i = 0; i < kMixerStrips; ++i)
+        follow(s.strip[static_cast<std::size_t>(i)],
+               m.strip[static_cast<std::size_t>(i < kMixerChannels ? bus.channelOfRow(i) : i)]);
 
     // ---- tracks (Tab 1 lanes, Tab 2 names)
     auto& tl = glue.timeline();
@@ -102,7 +114,9 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
     }
     const double viewStart = barSamples * s.viewStartBar;
     s.tracks.clear();
-    for (int i = 0; i < std::min(tl.numTracks(), layout::kArrTrackRows); ++i) {
+    scrollTracks(0, tl.numTracks());
+    s.moreTracks = std::max(0, tl.numTracks() - layout::kArrTrackRows);
+    for (int i = s.firstTrack; i < std::min(tl.numTracks(), s.firstTrack + layout::kArrTrackRows); ++i) {
         const auto& t = tl.track(i);
         FaceState::TrackRow row;
         row.name = t.name();
@@ -115,6 +129,11 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
             fc.start = (c0 - viewStart) / viewSamples;
             fc.end   = (c1 - viewStart) / viewSamples;
             if (fc.start >= 1.0 || fc.end <= 0.0) continue;
+            fc.id         = c.id;
+            fc.fadeIn     = static_cast<double>(pl.fadeInSamples) / viewSamples;
+            fc.fadeOut    = static_cast<double>(pl.fadeOutSamples) / viewSamples;
+            fc.headInView = fc.start >= 0.0;
+            fc.tailInView = fc.end <= 1.0;
             // Only the part of the clip inside the view: its own waveform.
             const double v0 = std::max(c0, viewStart), v1 = std::min(c1, viewStart + viewSamples);
             const auto srcOff = static_cast<std::size_t>(std::max<std::int64_t>(0, pl.sourceOffsetSamples)) +
@@ -155,7 +174,7 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
         return p ? p->name() : std::string();
     };
     for (int i = 0; i < 6; ++i)
-        s.inserts[static_cast<std::size_t>(i)] = nameOf(glue.channelInserts(s.selectedTrack), i);
+        s.inserts[static_cast<std::size_t>(i)] = nameOf(glue.channelInserts(bus.channelOfRow(s.selectedTrack)), i);
     for (int i = 0; i < 6; ++i)
         s.masterInserts[static_cast<std::size_t>(i)] = nameOf(glue.masterInserts(), i);
     const int bank = std::clamp(static_cast<int>(std::lround(bus.get(ParamId::Mixer_BankSelect))), 0, kMixerBanks - 1);
@@ -172,7 +191,7 @@ void FaceFeed::update(EngineGlue& glue, const ParamBus& bus, Tab tab, double dt)
             nm = strip < tl.numTracks() ? tl.track(strip).name() : "CH " + std::to_string(strip + 1);
             int k = 0;
             for (int i = 0; i < 6 && k < 3; ++i) {
-                std::string n = nameOf(glue.channelInserts(strip), i);
+                std::string n = nameOf(glue.channelInserts(bus.channelOfRow(strip)), i);
                 if (!n.empty()) ins[static_cast<std::size_t>(k++)] = std::move(n);
             }
         }

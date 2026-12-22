@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -172,9 +173,9 @@ public:
     // Take a track off the timeline. The tracks below move up a row.
     bool removeTrack(int idx);
 
-    // The mixer channels of the first `rows` rows: the tracks' own, then the
+    // Fill in the mixer channel of each row: the tracks' own, then the
     // free channels in order for the rows without a track.
-    std::vector<int> channelOrder(int rows) const;
+    void channelOrder(std::span<int> rows) const noexcept;
     // The row of the track on a mixer channel, -1 if none plays there.
     int rowOfChannel(int channel) const noexcept;
     // Keep a free channel from being handed to a new track (a deleted track
@@ -182,7 +183,7 @@ public:
     void holdChannel(int channel, bool hold) noexcept;
     bool channelHeld(int channel) const noexcept;
     // The channel the next new track gets.
-    int nextChannel() const;
+    int nextChannel() const noexcept;
 
     // Replace this timeline's tracks with a copy of `other`'s (audio
     // sources are shared, not duplicated). Must run on the thread that
@@ -233,6 +234,9 @@ public:
 private:
     int                            sampleRate_;
     std::vector<Track>             tracks_;
+    // The first channel at or after `from` with no track, held or not held.
+    int nextFree(int from, bool held) const noexcept;
+
     std::vector<int>               heldChannels_;
     SnapshotCell<TimelineSnapshot> cell_;
 };

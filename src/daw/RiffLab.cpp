@@ -7,6 +7,44 @@
 
 namespace hem {
 
+namespace {
+
+const std::shared_ptr<SourceBuffer>& originalOf(const ClipOnTimeline& c) noexcept {
+    return c.source->repairedFrom ? c.source->repairedFrom : c.source;
+}
+
+// Put another version of the same riff (the original or a repair) under a
+// clip. The clip goes on playing the same part of the riff.
+void refit(ClipOnTimeline& c, const std::shared_ptr<SourceBuffer>& to) {
+    if (c.source == to) return;
+    ClipPlacement pl = c.clip.placement();
+    auto& fit = c.fit;
+    const std::int64_t whole = originalOf(c)->frames();
+    const auto scaled = [](std::int64_t at, std::int64_t from, std::int64_t into) {
+        return from == into ? at
+                            : std::llround(static_cast<double>(at) * static_cast<double>(into) / static_cast<double>(from));
+    };
+    // The part of the original it plays: as remembered, unless it was trimmed since.
+    if (!c.source->repairedFrom) {
+        fit.origOffset = pl.sourceOffsetSamples;
+        fit.origLength = pl.lengthSamples;
+    } else if (fit.origLength < 0 || fit.offset != pl.sourceOffsetSamples || fit.length != pl.lengthSamples) {
+        fit.origOffset = scaled(pl.sourceOffsetSamples, c.source->frames(), whole);
+        fit.origLength = scaled(pl.sourceOffsetSamples + pl.lengthSamples, c.source->frames(), whole) - fit.origOffset;
+    }
+    pl.sourceOffsetSamples = scaled(fit.origOffset, whole, to->frames());
+    pl.lengthSamples       = scaled(fit.origOffset + fit.origLength, whole, to->frames()) - pl.sourceOffsetSamples;
+    pl.fadeInSamples       = std::min(pl.fadeInSamples, static_cast<float>(pl.lengthSamples));
+    pl.fadeOutSamples      = std::min(pl.fadeOutSamples, static_cast<float>(pl.lengthSamples) - pl.fadeInSamples);
+    fit.offset = pl.sourceOffsetSamples;
+    fit.length = pl.lengthSamples;
+    c.clip     = AudioClip(c.clip.name(), to->numChannels, to->frames());
+    c.clip.placement() = pl;
+    c.source   = to;
+}
+
+} // namespace
+
 RiffLab::~RiffLab() {
     if (job_.valid()) job_.wait();
 }
@@ -36,7 +74,6 @@ void RiffLab::reset() {
     job_ = {};
     original_.reset();
     shown_.reset();
-    originalPlacement_ = {};
     haveWanted_ = false;
     shownIsRepair_ = false;
     pendingRestart_ = false;
@@ -71,34 +108,41 @@ RiffLab::Result RiffLab::render(std::shared_ptr<SourceBuffer> original,
     buf->sampleRate  = sampleRate;
     buf->numChannels = ch;
     buf->channels.assign(static_cast<std::size_t>(ch), fixed);
+    buf->repairedFrom = original;
     r.buffer = std::move(buf);
     return r;
 }
 
-void RiffLab::install(Timeline& tl, const std::shared_ptr<SourceBuffer>& buf) {
-    if (tl.numTracks() == 0 || tl.track(0).clips().empty() || !buf) return;
-    auto& cot = tl.track(0).clips().front();
-    // The original gets its own trim back; a repair plays whole, from
-    // the same start, with the clip's gain and fades.
-    ClipPlacement pl = (buf == original_) ? originalPlacement_ : cot.clip.placement();
-    pl.timelineStartSamples = cot.clip.placement().timelineStartSamples;
-    if (buf != original_) {
-        pl.sourceOffsetSamples = 0;
-        pl.lengthSamples       = buf->frames();
-        pl.looped              = false;
+void RiffLab::putShown(Timeline& tl) const {
+    std::vector<ClipOnTimeline*> riff;
+    for (auto& c : tl.track(0).clips())
+        if (c.source && originalOf(c) == original_) riff.push_back(&c);
+    std::sort(riff.begin(), riff.end(), [](const auto* a, const auto* b) {
+        return a->clip.placement().timelineStartSamples < b->clip.placement().timelineStartSamples;
+    });
+    bool changed = false;
+    std::int64_t endWas = -1, endIs = -1;
+    for (auto* c : riff) {
+        const ClipPlacement was = c->clip.placement();
+        if (c->source != shown_) { refit(*c, shown_); changed = true; }
+        auto& pl = c->clip.placement();
+        if (was.timelineStartSamples == endWas) pl.timelineStartSamples = endIs;   // pieces that touched still touch
+        endWas = was.timelineStartSamples + was.lengthSamples;
+        endIs  = pl.timelineStartSamples + pl.lengthSamples;
     }
-    const std::string name = cot.clip.name();
-    cot.source = buf;
-    cot.clip   = AudioClip(name, buf->numChannels, buf->frames());
-    cot.clip.placement() = pl;
-    shown_ = buf;
-    tl.rebuildSnapshot();
+    if (changed) tl.rebuildSnapshot();
+}
+
+ClipOnTimeline RiffLab::asSaved(const ClipOnTimeline& clip, int row) const {
+    ClipOnTimeline c = clip;
+    if (row == 0 && c.source && original_ && originalOf(c) == original_) refit(c, original_);
+    return c;
 }
 
 std::string RiffLab::update(Timeline& tl, const hem::dsp::RiffRepairParams& p, double bpm) {
     std::string status;
-    // Which riff is on track 1 now? A clip we did not put there (import,
-    // record, open) becomes the new original.
+    // Which riff is on track 1 now? Its first clip's: imported, recorded,
+    // opened, moved there or brought back by undo.
     std::shared_ptr<SourceBuffer> onClip;
     if (tl.numTracks() > 0 && !tl.track(0).clips().empty())
         onClip = tl.track(0).clips().front().source;
@@ -106,13 +150,13 @@ std::string RiffLab::update(Timeline& tl, const hem::dsp::RiffRepairParams& p, d
         if (original_) { original_.reset(); shown_.reset(); shownIsRepair_ = false; }
         return status;
     }
-    if (onClip != shown_ && onClip != original_) {
-        original_       = onClip;
-        shown_          = onClip;
-        originalPlacement_ = tl.track(0).clips().front().clip.placement();
-        shownIsRepair_  = false;
-        haveWanted_     = false;   // re-apply the current knobs to the new riff
+    if (const auto riff = onClip->repairedFrom ? onClip->repairedFrom : onClip; riff != original_) {
+        original_      = riff;
+        shown_         = onClip;
+        shownIsRepair_ = false;
+        haveWanted_    = false;   // re-apply the current knobs to the new riff
     }
+    putShown(tl);
 
     // A finished render: install it if it still matches what is wanted.
     if (job_.valid() &&
@@ -120,7 +164,8 @@ std::string RiffLab::update(Timeline& tl, const hem::dsp::RiffRepairParams& p, d
         Result r = job_.get();
         job_ = {};
         if (r.buffer && r.from == original_ && haveWanted_ && sameParams(r.params, wanted_)) {
-            install(tl, r.buffer);
+            shown_ = r.buffer;
+            putShown(tl);
             shownParams_   = r.params;
             shownBpm_      = wantedBpm_;
             shownIsRepair_ = true;
@@ -133,7 +178,8 @@ std::string RiffLab::update(Timeline& tl, const hem::dsp::RiffRepairParams& p, d
         wanted_ = p; wantedBpm_ = bpm; haveWanted_ = true;
         if (isNeutral(p)) {
             if (shown_ != original_) {
-                install(tl, original_);
+                shown_ = original_;
+                putShown(tl);
                 status = "[RIFF] Riff Lab at neutral: original riff restored.";
             }
             shownIsRepair_ = false;

@@ -138,6 +138,7 @@ void AudioIo::process(const float* inInterleaved, float* outInterleaved,
                         ? inInterleaved + done * inStride
                         : nullptr;
         renderChunk(in, outInterleaved + 2 * done, n);
+        glue_.noteFramesRendered(n);
         done += n;
     }
 }

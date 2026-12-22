@@ -399,15 +399,14 @@ ParamId resolveParam(const ControlDecl& c, const ParamBus& bus) noexcept {
     const MixerField field = mixerFieldOf(c.param);
     int strip = 0;
     if (c.slot == kSlotSelectedTrack) {
-        strip = std::clamp(
-            static_cast<int>(std::lround(bus.get(ParamId::Session_SelectedTrack))),
-            0, kMixerChannels - 1);
+        strip = bus.selectedChannel();
     } else {
         const int bank = std::clamp(
             static_cast<int>(std::lround(bus.get(ParamId::Mixer_BankSelect))),
             0, kMixerBanks - 1);
         strip = bank * kMixerVisibleStrips + c.slot;
         if (strip >= kMixerStrips) return ParamId::None;
+        if (strip < kMixerChannels) strip = bus.channelOfRow(strip);
     }
     return mixerParam(strip, field);
 }

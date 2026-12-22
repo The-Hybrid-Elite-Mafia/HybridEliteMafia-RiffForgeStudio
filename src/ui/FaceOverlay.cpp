@@ -112,6 +112,9 @@ void glow(const Renderer& rd, std::vector<DrawOp>& out, const Rect& r, Rgba8 c) 
 
 // ---- Shared strip -----------------------------------------------------------
 
+// The SNAP readout starts here, as a part of the readout window's width.
+constexpr double kSnapFrom = 0.88;
+
 void topStrip(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::vector<DrawOp>& out) {
     const auto& g = layout::top(s.tab);
     for (int i = 0; i < 5; ++i) {
@@ -123,13 +126,14 @@ void topStrip(const Renderer& rd, const FaceState& s, const ParamBus& bus, std::
     // Readout window: BPM | TIME SIG | POSITION | KEY | GRID | SNAP
     const Rect& r = g.readout;
     struct Cell { const char* label; std::string value; double from, to; Rgba8 c; };
+    const bool snap = bus.get(ParamId::SessionSnap) >= 0.5f;
     const Cell cells[6] = {
         {"BPM",   fmt2(s.bpm),                                   0.00, 0.17, kCyan},
         {"",      std::to_string(s.tsNum) + "/" + std::to_string(s.tsDen), 0.17, 0.27, kCyan},
         {"",      fmt3(s.bar, s.beat, s.tick),                          0.27, 0.51, kCyan},
         {"KEY:",  keyName(bus.get(ParamId::SessionKey)),                0.51, 0.74, kAmber},
-        {"GRID:", gridName(bus.get(ParamId::SessionGrid)),              0.74, 0.88, kCyan},
-        {"SNAP:", "ON",                                                 0.88, 1.00, kCyan},
+        {"GRID:", gridName(bus.get(ParamId::SessionGrid)),              0.74, kSnapFrom, kCyan},
+        {"SNAP:", snap ? "ON" : "OFF",                                  kSnapFrom, 1.00, snap ? kCyan : kDim},
     };
     const int valuePx = r.h >= 70 ? 24 : 22;
     for (int i = 0; i < 6; ++i) {
@@ -157,7 +161,7 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
     if (!s.browserNote.empty())
         rd.text(out, s.browserNote, kArrBrowserList.x + 12, y, 12, kDim, Align::Left, kArrBrowserList.w - 20);
     else if (s.browserItems.empty())
-        rd.text(out, "Drop .wav / .sfz files on the window",
+        rd.text(out, "Drop WAV, MP3, FLAC or MIDI files on the window",
                 kArrBrowserList.x + 12, y, 12, kDim, Align::Left, kArrBrowserList.w - 20);
     y = kArrBrowserList.y + kBrowserListTop;
     const int first = std::clamp(s.browserScroll, 0, std::max(0, static_cast<int>(s.browserItems.size()) - 1));
@@ -190,9 +194,9 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
         bar(out, {kArrTrackHeaders.x, ry + rowH - 1, kArrTrackHeaders.w + L.w + 4, 1}, Rgba8{0x26, 0x2C, 0x34, 0xFF});
         if (i >= static_cast<int>(s.tracks.size())) continue;
         const auto& t = s.tracks[static_cast<std::size_t>(i)];
-        const bool sel = i == s.selectedTrack;
+        const bool sel = s.firstTrack + i == s.selectedTrack;
         if (sel) bar(out, {kArrTrackHeaders.x, ry + 2, 3, rowH - 5}, kAmber);
-        char num[8]; std::snprintf(num, sizeof num, "%02d", i + 1);
+        char num[16]; std::snprintf(num, sizeof num, "%02d", s.firstTrack + i + 1);
         rd.text(out, std::string(num) + " - " + t.name, kArrTrackHeaders.x + 10, ry + rowH / 2 - 8, 14,
                 sel ? kCyan : kText, Align::Left, kArrTrackHeaders.w - 16);
         for (const auto& c : t.clips) {
@@ -201,11 +205,28 @@ void arrange(const Renderer& rd, const FaceState& s, std::vector<DrawOp>& out) {
             if (x1 - x0 < 2) continue;
             const Rect cr{x0, ry + 4, x1 - x0, rowH - 9};
             bar(out, cr, kClipBg);
-            bar(out, {cr.x, cr.y, cr.w, 1}, kCyan);
-            bar(out, {cr.x, cr.y + cr.h - 1, cr.w, 1}, kCyan);
+            const bool picked = c.id != 0 && c.id == s.selectedClip;
+            const Rgba8 edge = picked ? kAmber : kCyan;
+            bar(out, {cr.x, cr.y, cr.w, 1}, edge);
+            bar(out, {cr.x, cr.y + cr.h - 1, cr.w, 1}, edge);
+            if (c.headInView) bar(out, {cr.x, cr.y, 1, cr.h}, edge);
+            if (c.tailInView) bar(out, {cr.x + cr.w - 1, cr.y, 1, cr.h}, edge);
             wave(out, {cr.x + 2, cr.y + 2, cr.w - 4, cr.h - 4}, c.peaks, kCyan);
+            // Fades: the slope, and on the selected clip the grips to drag.
+            const int in = static_cast<int>(c.fadeIn * L.w), outW = static_cast<int>(c.fadeOut * L.w);
+            for (int px = 0; c.headInView && px < std::min(in, cr.w); px += 2)
+                bar(out, {cr.x + px, cr.y + cr.h - 3 - (cr.h - 4) * px / in, 2, 2}, kAmber);
+            for (int px = 0; c.tailInView && px < std::min(outW, cr.w); px += 2)
+                bar(out, {cr.x + cr.w - 2 - px, cr.y + cr.h - 3 - (cr.h - 4) * px / outW, 2, 2}, kAmber);
+            if (picked && c.headInView && in < cr.w)
+                bar(out, {std::min(cr.x + in, cr.x + cr.w - 9), cr.y, 9, 9}, kAmber);
+            if (picked && c.tailInView && outW < cr.w)
+                bar(out, {std::max(cr.x + cr.w - 9 - outW, cr.x), cr.y, 9, 9}, kAmber);
         }
     }
+    if (s.moreTracks > 0)
+        rd.text(out, "+" + std::to_string(s.moreTracks) + " MORE: WHEEL HERE", kArrTrackHeaders.x + 10,
+                kArrTimeline.y + 40, 10, kAmber, Align::Left, kArrTrackHeaders.w - 16);
     if (s.tracks.empty())
         rd.text(out, "No tracks yet: IMPORT a WAV, record, or let ACE-Step make one.", L.x + 20, L.y + 20, 14, kDim, Align::Left, L.w - 30);
     if (s.playhead >= 0.0 && s.playhead <= 1.0) {
@@ -471,7 +492,10 @@ int trackRowHit(int x, int y) noexcept {
     return (y - h.y) / (h.h / layout::kArrTrackRows);
 }
 
-bool snapHit(Tab, int, int) noexcept { return false; }
+bool snapHit(Tab current, int x, int y) noexcept {
+    const Rect& r = layout::top(current).readout;
+    return inside(r, x, y) && x >= r.x + static_cast<int>(r.w * kSnapFrom);
+}
 
 int bankArrowHit(int x, int y) noexcept {
     if (y < 270 || y > 307) return -1;

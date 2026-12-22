@@ -144,23 +144,24 @@ bool Timeline::removeTrack(int idx) {
     return true;
 }
 
-std::vector<int> Timeline::channelOrder(int rows) const {
-    std::vector<int>  order;
-    std::vector<bool> taken(static_cast<std::size_t>(kMaxTracks + rows), false);
-    for (const auto& t : tracks_) {
-        order.push_back(t.channel());
-        taken[static_cast<std::size_t>(t.channel())] = true;
-    }
-    // Rows without a track: the free channels in order, held ones last.
-    for (const bool held : {false, true})
-        for (int c = 0; static_cast<int>(order.size()) < rows && c < static_cast<int>(taken.size()); ++c)
-            if (!taken[static_cast<std::size_t>(c)] && channelHeld(c) == held) order.push_back(c);
-    order.resize(static_cast<std::size_t>(std::max(rows, 0)));
-    return order;
+int Timeline::nextFree(int from, bool held) const noexcept {
+    while (rowOfChannel(from) >= 0 || (from < kMaxTracks && channelHeld(from) != held)) ++from;
+    return from;
 }
 
-int Timeline::nextChannel() const {
-    return channelOrder(numTracks() + 1).back();
+void Timeline::channelOrder(std::span<int> rows) const noexcept {
+    std::size_t n = 0;
+    for (; n < rows.size() && n < tracks_.size(); ++n) rows[n] = tracks_[n].channel();
+    // Rows without a track: the free channels in order, held ones last.
+    for (const bool held : {false, true})
+        for (int c = nextFree(0, held); n < rows.size() && c < kMaxTracks; c = nextFree(c + 1, held))
+            rows[n++] = c;
+    for (int c = kMaxTracks; n < rows.size(); ++c) rows[n++] = c;
+}
+
+int Timeline::nextChannel() const noexcept {
+    const int c = nextFree(0, false);
+    return c < kMaxTracks ? c : nextFree(0, true);
 }
 
 int Timeline::rowOfChannel(int channel) const noexcept {
