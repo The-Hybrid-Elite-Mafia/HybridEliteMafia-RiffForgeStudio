@@ -31,21 +31,33 @@ PumpResult pumpMessages(double budgetMs) {
 // A timer without a window: Windows runs it from any message loop of this
 // thread, its own loops for menus and window dragging included.
 struct ModalTicker::Impl {
-    std::function<void()> tick;
-    UINT_PTR              id = 0;
+    using Clock = std::chrono::steady_clock;
+    std::function<void()>     draw;
+    std::chrono::milliseconds quiet{0};
+    Clock::time_point         last = Clock::now();
+    UINT_PTR                  id   = 0;
+
+    void look() {
+        if (Clock::now() - last < quiet) return;
+        draw();
+        last = Clock::now();
+    }
 
     static thread_local Impl* current;
     static void CALLBACK fired(HWND, UINT, UINT_PTR id, DWORD) {
-        if (current != nullptr && current->id == id) current->tick();
+        if (current != nullptr && current->id == id) current->look();
     }
 };
 thread_local ModalTicker::Impl* ModalTicker::Impl::current = nullptr;
 
-ModalTicker::ModalTicker(std::function<void()> tick, int everyMs) : impl_(std::make_unique<Impl>()) {
-    impl_->tick    = std::move(tick);
+ModalTicker::ModalTicker(std::function<void()> draw, int everyMs, int quietMs) : impl_(std::make_unique<Impl>()) {
+    impl_->draw    = std::move(draw);
+    impl_->quiet   = std::chrono::milliseconds(quietMs);
     Impl::current  = impl_.get();
     impl_->id      = SetTimer(nullptr, 0, static_cast<UINT>(std::max(1, everyMs)), &Impl::fired);
 }
+
+void ModalTicker::drawn() { impl_->last = Impl::Clock::now(); }
 
 ModalTicker::~ModalTicker() {
     if (impl_->id != 0) KillTimer(nullptr, impl_->id);
@@ -57,7 +69,8 @@ ModalTicker::~ModalTicker() {
 PumpResult pumpMessages(double) { return {}; }
 
 struct ModalTicker::Impl {};
-ModalTicker::ModalTicker(std::function<void()>, int) {}
+ModalTicker::ModalTicker(std::function<void()>, int, int) {}
+void ModalTicker::drawn() {}
 ModalTicker::~ModalTicker() = default;
 
 #endif

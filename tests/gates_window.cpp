@@ -127,7 +127,7 @@ void runWindowGates() {
         openWindows(false);
         gMenuTicks = 0;
         {
-            hem::ui::ModalTicker ticker([] { ++gMenuTicks; }, 15);
+            hem::ui::ModalTicker ticker([] { ++gMenuTicks; }, 15, 0);
             PostMessageW(gWindows[1].hwnd, WM_APP, 0, 0);
             hem::ui::pumpMessages(8.0);
         }
@@ -139,13 +139,27 @@ void runWindowGates() {
               std::to_string(during) + " updates in 0.4 s");
         check(gMenuTicks == during, "PLUGIN WINDOWS: the extra updates stop with the ticker");
     }
+    {
+        // A slow computer: one picture takes 60 ms. "Handle messages until
+        // none are left" (what GLFW does) must still come to an end, or no
+        // click is ever answered.
+        int pictures = 0;
+        hem::ui::ModalTicker ticker([&] { ++pictures; Sleep(60); }, 15, 40);
+        Sleep(60);
+        const auto t0 = GetTickCount64();
+        MSG m;
+        while (GetTickCount64() - t0 < 1500 && PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+        const auto took = GetTickCount64() - t0;
+        check(took < 300 && pictures >= 1, "SLOW COMPUTER: drawing in between never keeps RiffForge from its clicks",
+              "back after " + std::to_string(took) + " ms, " + std::to_string(pictures) + " picture(s)");
+    }
 }
 
 #else
 
 void runWindowGates() {
     const auto r = hem::ui::pumpMessages(8.0);
-    hem::ui::ModalTicker ticker([] {}, 15);
+    hem::ui::ModalTicker ticker([] {}, 15, 40);
     check(r.handled == 0 && !r.quit, "PLUGIN WINDOWS: Windows only, nothing to do on this system");
 }
 

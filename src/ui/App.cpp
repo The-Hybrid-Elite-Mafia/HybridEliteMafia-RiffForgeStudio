@@ -486,10 +486,7 @@ int App::run() {
     // While Windows runs a loop of its own (a window is being dragged, a
     // plugin has a menu open) the loop below stands still: keep the picture
     // moving from there.
-    ModalTicker ticker([this] {
-        const auto idle = std::chrono::steady_clock::now() - impl_->lastFrame;
-        if (!impl_->inFrame && idle > std::chrono::milliseconds(40)) pictureOnlyFrame();
-    }, 15);
+    ModalTicker ticker([this] { if (!impl_->inFrame) pictureOnlyFrame(); }, 15, 40);
     while (!quit_ && !glfwWindowShouldClose(impl_->window)) {
         // With plugin windows open their redraws share this thread: give them
         // a slice per frame instead of waiting until they are all done.
@@ -502,6 +499,7 @@ int App::run() {
         impl_->inFrame = true;
         frame(false);
         impl_->inFrame = false;
+        ticker.drawn();
     }
     return 0;
 }

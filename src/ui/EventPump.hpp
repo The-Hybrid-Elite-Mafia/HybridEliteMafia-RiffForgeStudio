@@ -28,13 +28,16 @@ PumpResult pumpMessages(double budgetMs);
 
 // While a window is dragged by its title bar, or a plugin has a menu or a
 // message box open, Windows runs a message loop of its own and pumpMessages()
-// does not return. The ticker calls `tick` about every `everyMs` all the
-// same. `tick` runs on the thread that made the ticker, and also between
-// ordinary messages: it must be able to tell that it is not needed.
+// does not return. The ticker looks about every `everyMs` and calls `draw`
+// when no picture has been finished for `quietMs`. The wait counts from the
+// END of the last picture: on a slow computer one picture can take longer
+// than the wait, and RiffForge must still get back to its clicks in between.
+// `draw` runs on the thread that made the ticker.
 class ModalTicker {
 public:
-    ModalTicker(std::function<void()> tick, int everyMs);
+    ModalTicker(std::function<void()> draw, int everyMs, int quietMs);
     ~ModalTicker();
+    void drawn();   // RiffForge has just finished a picture by itself
     ModalTicker(const ModalTicker&)            = delete;
     ModalTicker& operator=(const ModalTicker&) = delete;
 
